@@ -3,29 +3,70 @@ server {
     server_name stream.example.com;
 
     # Your existing TLS directives go here.
+    # Recommend TLS 1.2+ and HSTS after confirming HTTPS works.
 
+    # Deny access to dotfiles, backups, examples, SQLite databases, and runtime config.
+    location ~ /\. {
+        deny all;
+        return 404;
+    }
+
+    location ~* \.(sqlite|sqlite-wal|sqlite-shm|bak|example|log|tmp)$ {
+        deny all;
+        return 404;
+    }
+
+    location ^~ /config/ {
+        deny all;
+        return 404;
+    }
+
+    # Block direct web access to control config and CLI setup script.
+    location = /control/control-config.php {
+        deny all;
+        return 404;
+    }
+
+    location = /control/setup.php {
+        deny all;
+        return 404;
+    }
+
+    # Optional PHP /control panel — execute strictly index.php only.
     location ^~ /control/ {
         alias /opt/splicecast/control/;
         index index.php;
         try_files $uri $uri/ /control/index.php?$query_string;
     }
 
-    location ~ ^/control/(.+\.php)$ {
-        alias /opt/splicecast/control/$1;
+    location = /control/index.php {
         include fastcgi_params;
-        fastcgi_param SCRIPT_FILENAME /opt/splicecast/control/$1;
+        fastcgi_param SCRIPT_FILENAME /opt/splicecast/control/index.php;
         fastcgi_param DOCUMENT_ROOT /opt/splicecast/control;
+        fastcgi_param HTTPS on;
         fastcgi_pass unix:/run/php/php8.3-fpm.sock;
     }
 
-    # Restrict administrative/debug endpoints so only local PHP /control reaches them.
+    location ~ ^/control/.*\.php$ {
+        deny all;
+        return 404;
+    }
+
+    # Defense-in-depth: restrict Node.js admin endpoints to localhost.
+    # Primary protection is SPLICECAST_ADMIN_TOKEN in SpliceCast itself.
     location ~ ^/(health|ping|reload|admin|outputs|debug|decision|clear_cache|trigger_break)(/|$) {
         allow 127.0.0.1;
         allow ::1;
         deny all;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_pass http://127.0.0.1:9000;
     }
 
+    # Public streaming & HLS/SGAI routes.
     location / {
         proxy_http_version 1.1;
         proxy_set_header Host $host;

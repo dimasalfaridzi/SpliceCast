@@ -90,7 +90,7 @@ splicecast/
 ## Quick Start
 
 ### Requirements
-- Node.js `>= 18.0.0` (Node `>= 22.5` recommended for built-in `node:sqlite` telemetry)
+- Node.js `>= 22.5.0` (required for built-in `node:sqlite` telemetry and feature tests)
 - `ffmpeg` and `ffprobe` on `PATH` (`libfdk_aac` required for HE-AAC / HE-AACv2 origins)
 - Optional: PHP 8.1+ with PHP-FPM (and `php-sqlite3` for ACL & analytics) for `/control`
 
@@ -125,17 +125,17 @@ Values are encoded with `URLSearchParams` (e.g., `+` → `%2B`, `,` → `%2C`), 
 
 ## HTTP Endpoints
 
-| Endpoint | Description |
-|---|---|
-| `GET /health`, `/ping` | Engine health, uptime, memory, active listeners, cache & SQLite status |
-| `GET /reload`, `/admin/reload` | Reload `config/outputs.json` immediately |
-| `GET /outputs` | Sanitized list of configured outputs and active counts |
-| `GET /trigger_break?station=<slug>&dur=<sec>` | Manually open a break window for mid-roll insertion |
-| `GET /decision?output=<slug>&trigger=<url\|meta\|preroll>` | Test VAST decision & listener context without playback |
-| `GET /debug` | Active breaks, cache keys, and AAC diagnostics |
-| `GET /clear_cache` | Clear RAM and disk ad caches |
-| `GET <public_path>` | Live ICY stream with inline splice |
-| `GET /hls/<station>/<mount>/<file>` | Shared HLS output with SGAI interstitials |
+| Endpoint | Method | Auth | Description |
+|---|---|---|---|
+| `GET /health`, `/ping` | `GET`/`HEAD` | Admin token (`SPLICECAST_PUBLIC_LIVENESS=1` opens `/ping`) | Engine health, uptime, memory, active listeners, concurrency & SQLite status |
+| `POST /reload`, `/admin/reload` | `POST` | Admin token | Reload `config/outputs.json` immediately |
+| `GET /outputs` | `GET` | Admin token | Sanitized list of configured outputs (secrets & query tokens redacted) |
+| `POST /trigger_break` | `POST` | Admin token | Manually open a break window (`station` & `dur` via JSON body or query string) |
+| `GET /decision?output=<slug>&trigger=<url\|meta\|preroll>` | `GET` | Admin token | Test VAST decision & listener context (redacted URLs & tracking event names) |
+| `POST /clear_cache` | `POST` | Admin token | Clear RAM and disk ad caches |
+| `GET /debug` | `GET` | Admin token | Active breaks, cache count, concurrency & AAC diagnostics |
+| `GET <public_path>` | `GET`/`HEAD` | Public | Live ICY stream with inline splice |
+| `GET /hls/<station>/<mount>/<file>` | `GET`/`HEAD` | Public | Shared HLS output with SGAI interstitials |
 
 Restrict administrative endpoints (`/health`, `/reload`, `/outputs`, `/decision`, `/debug`, `/clear_cache`, `/trigger_break`) to localhost in NGINX. See [`nginx/splicecast.conf.example`](nginx/splicecast.conf.example).
 
@@ -143,9 +143,36 @@ Restrict administrative endpoints (`/health`, `/reload`, `/outputs`, `/decision`
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `9000` | HTTP listen port |
+| `PORT` | `9000` | Public/combined HTTP listen port |
+| `SPLICECAST_BIND_HOST` | `127.0.0.1` | Bind address for the main HTTP server (set `0.0.0.0` for containers) |
+| `SPLICECAST_ADMIN_PORT` | `0` | Optional dedicated admin API port (`>0` separates admin from public server) |
+| `SPLICECAST_ADMIN_BIND_HOST` | `127.0.0.1` | Bind address for the dedicated admin server |
+| `SPLICECAST_ADMIN_TOKEN` | *(empty)* | Bearer token for admin endpoints (fail-closed `503` when unset) |
+| `SPLICECAST_ADMIN_TOKEN_FILE` | *(empty)* | Read admin token from a secret file instead of env var |
+| `SPLICECAST_ALLOW_INSECURE_LOCAL_ADMIN` | `0` | Opt-in: allow direct loopback admin access without a token |
+| `SPLICECAST_PUBLIC_LIVENESS` | `0` | Set to `1` to allow unauthenticated `GET /ping` liveness probes |
+| `SPLICECAST_TRUSTED_PROXIES` | `loopback` | Comma-separated IP/CIDR list (`loopback`, `none`, or CIDRs) trusted for forwarding headers |
+| `SPLICECAST_TRUST_CF_HEADERS` | `1` | Honor `CF-Connecting-IP` / `True-Client-IP` when peer is a trusted proxy |
+| `SPLICECAST_PUBLIC_BASE_URL` | *(empty)* | Explicit external origin URL for HLS SGAI `X-ASSET-LIST` / `/adasset/` links |
+| `SPLICECAST_INSECURE_TLS` | `0` | Opt-in override disabling upstream TLS verification (logs warning) |
+| `SPLICECAST_TLS_CA_FILE` | *(empty)* | Path to a custom trusted CA bundle PEM file |
+| `SSAI_ALLOW_PRIVATE` / `SPLICECAST_ALLOW_PRIVATE` | `0` | Set to `1` to allow private/loopback outbound URLs (lab/private deployments) |
+| `SPLICECAST_ALLOWED_PRIVATE_HOSTS` | *(empty)* | Comma-separated allowlist of private hostnames/IPs |
+| `SPLICECAST_MAX_REDIRECTS` | `3` | Max outbound HTTP redirects (`0..5`), re-validated per hop |
+| `SPLICECAST_MAX_AD_BYTES` | `15728640` | Max downloaded ad creative size (15 MB) |
+| `SPLICECAST_AD_FETCH_TIMEOUT_MS` | `10000` | Ad creative download timeout (ms) |
+| `SPLICECAST_MAX_FFMPEG_CONCURRENCY` | `4` | Max concurrent FFmpeg transcode/packaging processes |
+| `SPLICECAST_MAX_FFPROBE_CONCURRENCY` | `4` | Max concurrent ffprobe inspections |
+| `SPLICECAST_MAX_DISK_CACHE_MB` | `512` | Disk ad cache ceiling (MB) before LRU eviction |
+| `SPLICECAST_MAX_LISTENERS` | `0` | Max concurrent listeners (`0` = unlimited) |
+| `SPLICECAST_HLS_IDLE_TTL_MS` | `600000` | Stop idle HLS packager pipelines after inactivity (ms) |
+| `SPLICECAST_PRIVACY_IP_MODE` | `masked` | IP storage/logging mode: `masked`, `hashed`, `full`, or `none` |
+| `SPLICECAST_PRIVACY_STORE_UA` | `1` | Set to `0` to omit User-Agent from logs/SQLite/GA4 |
+| `SPLICECAST_FORWARD_IP_TO_VAST` | `1` | Set to `0` to stop forwarding listener IP to third-party VAST/beacons |
+| `SPLICECAST_IP_HASH_SALT` | *(random/process)* | Stable salt when `SPLICECAST_PRIVACY_IP_MODE=hashed` |
+| `SPLICECAST_HLS_SID_SECRET` | *(random/process)* | HMAC secret for SGAI session IDs |
+| `SPLICECAST_AUDIT_RETENTION_DAYS` | `90` | SQLite admin audit log retention days |
 | `SSAI_CONFIG_FILE` | `./config/outputs.json` | Path to runtime config |
-| `SSAI_ALLOW_PRIVATE` | `0` | Set to `1` to allow private/loopback URLs (lab testing only) |
 | `SSAI_CACHE_DIR` | `./ad_cache` | Transcoded audio disk cache directory |
 | `SSAI_SQLITE_FILE` | `<config dir>/ssai.sqlite` | SQLite telemetry database path |
 | `SSAI_SQLITE_ENABLED` | `1` | Set to `0` to disable SQLite telemetry |
@@ -167,11 +194,31 @@ Restrict administrative endpoints (`/health`, `/reload`, `/outputs`, `/decision`
 
 ## Optional `/control` Panel & PM2
 
-See [`deploy-update.sh`](deploy-update.sh) and [`ecosystem.config.js`](ecosystem.config.js). Change the default credentials in `control/control-config.php` (`admin` / `change-me-now`) before exposing `/control`:
+Run SpliceCast under a dedicated unprivileged account (e.g., `splicecast`), never as `root`.
+
+Initialize `control/control-config.php` via CLI before exposing `/control`:
 
 ```bash
-php -r "echo password_hash('YOUR-NEW-PASSWORD', PASSWORD_DEFAULT), PHP_EOL;"
+php control/setup.php
 ```
+
+Copy the generated `SPLICECAST_ADMIN_TOKEN` into your PM2/systemd environment (or `SPLICECAST_ADMIN_TOKEN_FILE` with mode `0600`/`0640`).
+
+## Migration Guide: v1.0.0 → v1.0.1
+
+1. **Bind Address**: Defaults to `127.0.0.1` instead of all interfaces. Set `SPLICECAST_BIND_HOST=0.0.0.0` in Docker/distributed setups.
+2. **Admin Authentication**: All admin routes fail closed (`503`) unless `SPLICECAST_ADMIN_TOKEN` (or `SPLICECAST_ADMIN_TOKEN_FILE`) is configured. Send `Authorization: Bearer <token>` (or `X-Admin-Token`).
+3. **HTTP Methods**: Change scripts calling `/reload`, `/admin/reload`, `/trigger_break`, or `/clear_cache` from `GET` to `POST`.
+4. **Upstream TLS Verification**: Enabled by default (`TLSv1.2+`). Supply internal CAs via `SPLICECAST_TLS_CA_FILE`, or explicitly set `SPLICECAST_INSECURE_TLS=1` only as a temporary override.
+5. **Trusted Reverse Proxies**: Configure `SPLICECAST_TRUSTED_PROXIES` (default `loopback`) when behind a non-loopback proxy or Docker bridge. Set `SPLICECAST_PUBLIC_BASE_URL` for explicit HLS SGAI URLs.
+6. **Private Network Origins**: Use `SPLICECAST_ALLOWED_PRIVATE_HOSTS` for specific internal hosts instead of globally enabling `SSAI_ALLOW_PRIVATE=1` where possible.
+7. **PHP `/control` Setup**: Default `change-me-now` credentials are rejected. Run `php control/setup.php` (or update `control/control-config.php` with a new `password_hash` and `admin_api_token`) and update NGINX using `nginx/splicecast.conf.example`.
+8. **Listener Privacy**: Stored/logged IPs now default to `masked` (`/24` IPv4, `/48` IPv6). Set `SPLICECAST_PRIVACY_IP_MODE=full` if you explicitly need full IP persistence.
+9. **Node.js Version**: Updated minimum `engines.node` to `>=22.5.0` to match built-in `node:sqlite`.
+
+## Listener Privacy
+
+SpliceCast processes listener IP address, User-Agent, optional geolocation (derived via local `geoip-lite`), optional query/header audience parameters (`age`, `gender`, `city`, `interests`, custom fields), and optional `Referer`. By default, IPs are masked before logging or SQLite storage (`SPLICECAST_PRIVACY_IP_MODE=masked`), raw session/ad logs expire after 30 days, and audit logs expire after 90 days. See [`SECURITY.md`](SECURITY.md) for full details.
 
 ## Roadmap
 

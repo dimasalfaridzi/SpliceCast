@@ -1,16 +1,62 @@
 <?php
 declare(strict_types=1);
 
+// Send baseline security headers on every response.
+header('X-Frame-Options: DENY');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: no-store');
+header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+
+function isControlHttpsRequest(array $panelCfg = []): bool {
+    if (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off') {
+        return true;
+    }
+    $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+    $trusted = is_array($panelCfg['trusted_proxies'] ?? null) ? $panelCfg['trusted_proxies'] : ['127.0.0.1', '::1'];
+    if ($remote !== '' && in_array($remote, $trusted, true)) {
+        $fwdProto = strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+        if ($fwdProto === 'https') return true;
+    }
+    return false;
+}
+
+function renderSetupRequired(string $reason): never {
+    http_response_code(503);
+    header('Content-Type: text/html; charset=utf-8');
+    $safeReason = htmlspecialchars($reason, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    echo "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SpliceCast Control — Setup Required</title>"
+        . "<style>:root{font-family:Inter,system-ui,sans-serif;color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0c0e12;color:#f5f5f5}.card{width:min(540px,calc(100% - 32px));background:#161920;border:1px solid #2c303a;border-radius:18px;padding:28px}pre{background:#0b0d11;border:1px solid #2c303a;border-radius:10px;padding:12px;overflow:auto}</style></head>"
+        . "<body><div class=\"card\"><h1>SpliceCast Control — Setup Required</h1><p>{$safeReason}</p><p>Run the CLI setup utility on the server:</p><pre>php control/setup.php</pre><p>Then configure the printed <code>SPLICECAST_ADMIN_TOKEN</code> for the Node.js engine and reload PHP-FPM/PM2.</p></div></body></html>";
+    exit;
+}
+
+$panelConfigFile = __DIR__ . '/control-config.php';
+if (!is_file($panelConfigFile)) {
+    renderSetupRequired('control/control-config.php does not exist. Default credentials are disabled in SpliceCast v1.0.1.');
+}
+$panel = require $panelConfigFile;
+if (!is_array($panel)) {
+    renderSetupRequired('control/control-config.php must return a configuration array.');
+}
+$configuredHash = (string)($panel['password_hash'] ?? '');
+if ($configuredHash === '' || password_verify('change-me-now', $configuredHash)) {
+    renderSetupRequired('Admin password hash is empty or uses the deprecated default password.');
+}
+$adminApiToken = trim((string)($panel['admin_api_token'] ?? ''));
+if ($adminApiToken === '') {
+    $adminApiToken = trim((string)(getenv('SPLICECAST_ADMIN_TOKEN') ?: ''));
+}
+
 session_name('splicecast_control');
 session_start([
     'cookie_httponly' => true,
-    'cookie_samesite' => 'Lax',
+    'cookie_samesite' => 'Strict',
+    'cookie_secure' => isControlHttpsRequest($panel),
     'use_strict_mode' => true,
+    'use_only_cookies' => true,
 ]);
 
-$panelConfigFile = __DIR__ . '/control-config.php';
-$panelExampleFile = __DIR__ . '/control-config.php.example';
-$panel = require (is_file($panelConfigFile) ? $panelConfigFile : $panelExampleFile);
 $configFile = (string)($panel['config_file'] ?? (dirname(__DIR__) . '/config/outputs.json'));
 $sqliteFile = (string)($panel['sqlite_file'] ?? (dirname($configFile) . '/ssai.sqlite'));
 $ssaiInternalUrl = rtrim((string)($panel['ssai_internal_url'] ?? 'http://127.0.0.1:9000'), '/');
@@ -99,19 +145,74 @@ function saveConfig(string $file, array $data): void {
 
 function validHttpUrl(string $url): bool {
     if (!filter_var($url, FILTER_VALIDATE_URL)) return false;
-    $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
-    return in_array($scheme, ['http', 'https'], true);
+    $parts = parse_url($url);
+    if (!is_array($parts)) return false;
+    $scheme = strtolower((string)($parts['scheme'] ?? ''));
+    if (!in_array($scheme, ['http', 'https'], true)) return false;
+    if (isset($parts['user']) || isset($parts['pass'])) return false;
+    return true;
 }
 
-function ssaiInternalGet(string $url, int $timeoutSec = 3): array {
-    $ctx = stream_context_create([
-        'http' => [
-            'method' => 'GET',
-            'timeout' => $timeoutSec,
-            'ignore_errors' => true,
-            'header' => "Accept: application/json\r\nConnection: close\r\n",
-        ],
-    ]);
+function getControlClientIp(array $panel): string {
+    $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+    $trusted = is_array($panel['trusted_proxies'] ?? null) ? $panel['trusted_proxies'] : ['127.0.0.1', '::1'];
+    if (in_array($remote, $trusted, true)) {
+        foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_X_REAL_IP'] as $hKey) {
+            $cand = trim((string)($_SERVER[$hKey] ?? ''));
+            if ($cand !== '' && filter_var($cand, FILTER_VALIDATE_IP)) {
+                return $cand;
+            }
+        }
+        $xff = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+        if ($xff !== '') {
+            $parts = array_reverse(array_map('trim', explode(',', $xff)));
+            foreach ($parts as $cand) {
+                if ($cand !== '' && filter_var($cand, FILTER_VALIDATE_IP) && !in_array($cand, $trusted, true)) {
+                    return $cand;
+                }
+            }
+        }
+    }
+    return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+}
+
+function destroyControlSession(): void {
+    $_SESSION = [];
+    if (ini_get('session.use_cookies')) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', [
+            'expires' => time() - 42000,
+            'path' => $params['path'] ?: '/',
+            'domain' => $params['domain'] ?: '',
+            'secure' => (bool)$params['secure'],
+            'httponly' => (bool)$params['httponly'],
+            'samesite' => $params['samesite'] ?: 'Strict',
+        ]);
+    }
+    session_destroy();
+}
+
+function ssaiInternalRequest(string $url, string $method = 'GET', string $adminToken = '', ?array $jsonBody = null, int $timeoutSec = 3): array {
+    $headers = [
+        'Accept: application/json',
+        'Connection: close',
+    ];
+    if ($adminToken !== '') {
+        $headers[] = 'Authorization: Bearer ' . $adminToken;
+    }
+    $httpOpts = [
+        'method' => strtoupper($method),
+        'timeout' => $timeoutSec,
+        'ignore_errors' => true,
+    ];
+    if ($jsonBody !== null) {
+        $encoded = json_encode($jsonBody, JSON_UNESCAPED_SLASHES);
+        $headers[] = 'Content-Type: application/json';
+        $httpOpts['content'] = $encoded === false ? '{}' : $encoded;
+    }
+    $httpOpts['header'] = implode("\r\n", $headers) . "\r\n";
+
+    $ctx = stream_context_create(['http' => $httpOpts]);
     $raw = @file_get_contents($url, false, $ctx);
     $status = 0;
     if (isset($http_response_header) && is_array($http_response_header)) {
@@ -123,13 +224,110 @@ function ssaiInternalGet(string $url, int $timeoutSec = 3): array {
         }
     }
     if ($raw === false) {
-        return ['ok' => false, 'status' => $status, 'data' => null, 'error' => 'Unable to reach SSAI Node engine'];
+        return ['ok' => false, 'status' => $status, 'data' => null, 'error' => 'Unable to reach SpliceCast Node engine'];
     }
     $decoded = json_decode($raw, true);
     if (!is_array($decoded)) {
-        return ['ok' => false, 'status' => $status, 'data' => null, 'error' => 'Invalid JSON response from SSAI engine'];
+        return ['ok' => false, 'status' => $status, 'data' => null, 'error' => 'Invalid JSON response from SpliceCast engine'];
     }
-    return ['ok' => ($status >= 200 && $status < 300), 'status' => $status, 'data' => $decoded, 'error' => ''];
+    $errMsg = '';
+    if ($status < 200 || $status >= 300) {
+        $errMsg = (string)($decoded['error'] ?? ('Engine returned HTTP ' . $status));
+    }
+    return ['ok' => ($status >= 200 && $status < 300), 'status' => $status, 'data' => $decoded, 'error' => $errMsg];
+}
+
+function ssaiInternalGet(string $url, int $timeoutSec = 3, string $adminToken = ''): array {
+    return ssaiInternalRequest($url, 'GET', $adminToken, null, $timeoutSec);
+}
+
+function ssaiInternalPost(string $url, int $timeoutSec = 3, string $adminToken = '', ?array $jsonBody = null): array {
+    return ssaiInternalRequest($url, 'POST', $adminToken, $jsonBody, $timeoutSec);
+}
+
+// ---------- LOGIN RATE LIMITING ----------
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_SEC = 900;
+
+function loginRateLimitKey(string $ip, string $username): string {
+    return hash('sha256', strtolower($ip) . '|' . strtolower($username));
+}
+
+function checkLoginRateLimit(?PDO $pdo, string $ip, string $username): int {
+    $key = loginRateLimitKey($ip, $username);
+    $cutoff = time() - LOGIN_WINDOW_SEC;
+
+    if ($pdo) {
+        $stmt = $pdo->prepare('SELECT attempts, first_attempt_ts FROM login_attempts WHERE key_hash = ? LIMIT 1');
+        $stmt->execute([$key]);
+        $row = $stmt->fetch();
+        if (!$row) return 0;
+        if ((int)$row['first_attempt_ts'] < $cutoff) {
+            $pdo->prepare('DELETE FROM login_attempts WHERE key_hash = ?')->execute([$key]);
+            return 0;
+        }
+        if ((int)$row['attempts'] >= LOGIN_MAX_FAILURES) {
+            return max(1, ((int)$row['first_attempt_ts'] + LOGIN_WINDOW_SEC) - time());
+        }
+        return 0;
+    }
+
+    $rlFile = sys_get_temp_dir() . '/splicecast_login_rl.json';
+    if (!is_file($rlFile)) return 0;
+    $data = json_decode((string)@file_get_contents($rlFile), true);
+    if (!is_array($data) || !isset($data[$key])) return 0;
+    $rec = $data[$key];
+    if ((int)($rec['first'] ?? 0) < $cutoff) return 0;
+    if ((int)($rec['count'] ?? 0) >= LOGIN_MAX_FAILURES) {
+        return max(1, ((int)$rec['first'] + LOGIN_WINDOW_SEC) - time());
+    }
+    return 0;
+}
+
+function recordLoginFailure(?PDO $pdo, string $ip, string $username): void {
+    $key = loginRateLimitKey($ip, $username);
+    $now = time();
+    $cutoff = $now - LOGIN_WINDOW_SEC;
+
+    if ($pdo) {
+        $stmt = $pdo->prepare('SELECT attempts, first_attempt_ts FROM login_attempts WHERE key_hash = ? LIMIT 1');
+        $stmt->execute([$key]);
+        $row = $stmt->fetch();
+        if (!$row || (int)$row['first_attempt_ts'] < $cutoff) {
+            $pdo->prepare('INSERT OR REPLACE INTO login_attempts (key_hash, attempts, first_attempt_ts) VALUES (?, 1, ?)')->execute([$key, $now]);
+        } else {
+            $pdo->prepare('UPDATE login_attempts SET attempts = attempts + 1 WHERE key_hash = ?')->execute([$key]);
+        }
+        return;
+    }
+
+    $rlFile = sys_get_temp_dir() . '/splicecast_login_rl.json';
+    $data = is_file($rlFile) ? (json_decode((string)@file_get_contents($rlFile), true) ?: []) : [];
+    foreach ($data as $k => $v) {
+        if ((int)($v['first'] ?? 0) < $cutoff) unset($data[$k]);
+    }
+    if (!isset($data[$key])) {
+        $data[$key] = ['count' => 1, 'first' => $now];
+    } else {
+        $data[$key]['count'] = (int)$data[$key]['count'] + 1;
+    }
+    @file_put_contents($rlFile, json_encode($data), LOCK_EX);
+    @chmod($rlFile, 0600);
+}
+
+function clearLoginFailures(?PDO $pdo, string $ip, string $username): void {
+    $key = loginRateLimitKey($ip, $username);
+    if ($pdo) {
+        $pdo->prepare('DELETE FROM login_attempts WHERE key_hash = ?')->execute([$key]);
+        return;
+    }
+    $rlFile = sys_get_temp_dir() . '/splicecast_login_rl.json';
+    if (!is_file($rlFile)) return;
+    $data = json_decode((string)@file_get_contents($rlFile), true);
+    if (is_array($data) && isset($data[$key])) {
+        unset($data[$key]);
+        @file_put_contents($rlFile, json_encode($data), LOCK_EX);
+    }
 }
 
 // ---------- SQLITE INIT & FALLBACK ----------
@@ -211,6 +409,12 @@ CREATE TABLE IF NOT EXISTS ad_events (
 CREATE INDEX IF NOT EXISTS idx_ad_events_station_created ON ad_events (station, created_at);
 CREATE INDEX IF NOT EXISTS idx_ad_events_created ON ad_events (created_at);
 
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key_hash TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  first_attempt_ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS hourly_stats (
   bucket_hour TEXT NOT NULL,
   station TEXT NOT NULL,
@@ -260,8 +464,8 @@ function initSqliteStore(string $sqliteFile, array $panel): array {
             $seedUser = strtolower(trim((string)($panel['username'] ?? 'admin')));
             if ($seedUser === '') $seedUser = 'admin';
             $seedHash = (string)($panel['password_hash'] ?? '');
-            if ($seedHash === '') {
-                $seedHash = password_hash('change-me-now', PASSWORD_DEFAULT);
+            if ($seedHash === '' || password_verify('change-me-now', $seedHash)) {
+                throw new RuntimeException('Refusing to seed SQLite admin without a secure password hash. Run php control/setup.php.');
             }
             $now = gmdate('c');
             $stmt = $pdo->prepare(
@@ -545,13 +749,14 @@ function normalizeOutputsForUi(array $outputs): array {
             'preroll_cooldown_enabled' => $cooldownEnabled,
             'preroll_cooldown_sec' => $cooldownSec,
             'ga4_measurement_id' => (string)($out['ga4_measurement_id'] ?? ''),
-            'ga4_api_secret' => (string)($out['ga4_api_secret'] ?? ''),
+            'ga4_secret_set' => ((string)($out['ga4_api_secret'] ?? '')) !== '',
+            'ga4_api_secret' => '',
         ];
     }
     return $result;
 }
 
-function validateAndSaveOutput(array $input, string $configFile, string $ssaiInternalUrl, array $user, ?PDO $pdo): array {
+function validateAndSaveOutput(array $input, string $configFile, string $ssaiInternalUrl, string $adminApiToken, array $user, ?PDO $pdo): array {
     $config = loadConfig($configFile);
     $originalKey = strtolower(trim((string)($input['original_key'] ?? '')));
     $key = strtolower(trim((string)($input['key'] ?? '')));
@@ -668,7 +873,7 @@ function validateAndSaveOutput(array $input, string $configFile, string $ssaiInt
         'preroll_cooldown_enabled' => $prerollCooldownEnabled,
         'preroll_cooldown_sec' => $prerollCooldownSec,
         'ga4_measurement_id' => $gaId,
-        'ga4_api_secret' => $gaSecret,
+        'ga4_api_secret' => $gaSecret !== '' ? $gaSecret : (string)($existingItem['ga4_api_secret'] ?? ''),
     ]);
     ksort($config['outputs']);
     saveConfig($configFile, $config);
@@ -693,7 +898,7 @@ function validateAndSaveOutput(array $input, string $configFile, string $ssaiInt
         sprintf('path=%s preroll=%s cooldown=%s', $publicPath, $prerollEnabled ? 'on' : 'off', $prerollCooldownEnabled ? ($prerollCooldownSec . 's') : 'none')
     );
 
-    $reloadRes = ssaiInternalGet($ssaiInternalUrl . '/reload', 2);
+    $reloadRes = ssaiInternalPost($ssaiInternalUrl . '/reload', 2, $adminApiToken);
 
     return [
         'saved_key' => $key,
@@ -830,9 +1035,9 @@ $sqliteEnabled = (bool)$sqliteInit['enabled'];
 $pdo = $sqliteInit['pdo'];
 $sqliteNotice = (string)$sqliteInit['notice'];
 
-if (isset($_GET['logout'])) {
-    $_SESSION = [];
-    session_destroy();
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') === 'logout') {
+    verifyCsrf();
+    destroyControlSession();
     redirectSelf();
 }
 
@@ -868,7 +1073,7 @@ if (isset($_GET['api'])) {
         }
 
         if ($api === 'stats' && $_SERVER['REQUEST_METHOD'] === 'GET') {
-            $res = ssaiInternalGet($ssaiInternalUrl . '/health', 3);
+            $res = ssaiInternalGet($ssaiInternalUrl . '/health', 3, $adminApiToken);
             $health = $res['data'];
             if (is_array($health)) {
                 $isAllOutputs = (($currentUser['role'] ?? '') === 'admin' || !empty($currentUser['all_outputs']));
@@ -955,7 +1160,7 @@ if (isset($_GET['api'])) {
         verifyCsrf(isset($input['csrf']) && is_string($input['csrf']) ? $input['csrf'] : null);
 
         if ($api === 'save') {
-            $saved = validateAndSaveOutput($input, $configFile, $ssaiInternalUrl, $currentUser, $pdo);
+            $saved = validateAndSaveOutput($input, $configFile, $ssaiInternalUrl, $adminApiToken, $currentUser, $pdo);
             $msg = "Output '{$saved['saved_key']}' saved." . ($saved['engine_reloaded'] ? ' Engine reloaded.' : ' Saved to disk.');
             sendJson([
                 'ok' => true,
@@ -982,7 +1187,7 @@ if (isset($_GET['api'])) {
             saveConfig($configFile, $config);
             $stateLabel = !$currentlyEnabled ? 'enabled' : 'disabled';
             recordAudit($pdo, $currentUser, 'output_toggle', $key, "state={$stateLabel}");
-            $reloadRes = ssaiInternalGet($ssaiInternalUrl . '/reload', 2);
+            $reloadRes = ssaiInternalPost($ssaiInternalUrl . '/reload', 2, $adminApiToken);
             sendJson([
                 'ok' => true,
                 'notice' => "Output '{$key}' {$stateLabel}.",
@@ -1007,7 +1212,7 @@ if (isset($_GET['api'])) {
                 $pdo->prepare('DELETE FROM user_outputs WHERE output_slug = ?')->execute([$key]);
             }
             recordAudit($pdo, $currentUser, 'output_delete', $key, 'Deleted output configuration');
-            $reloadRes = ssaiInternalGet($ssaiInternalUrl . '/reload', 2);
+            $reloadRes = ssaiInternalPost($ssaiInternalUrl . '/reload', 2, $adminApiToken);
             sendJson([
                 'ok' => true,
                 'notice' => "Output '{$key}' deleted.",
@@ -1043,7 +1248,7 @@ if (isset($_GET['api'])) {
                     }
                 }
             }
-            $res = ssaiInternalGet($ssaiInternalUrl . '/decision?' . http_build_query($query), 6);
+            $res = ssaiInternalGet($ssaiInternalUrl . '/decision?' . http_build_query($query), 6, $adminApiToken);
             if (!$res['ok']) {
                 sendJson(['ok' => false, 'error' => $res['error'] ?: 'Failed to query decision endpoint'], 502);
             }
@@ -1052,7 +1257,7 @@ if (isset($_GET['api'])) {
 
         if ($api === 'clear_cache') {
             requirePerm($currentUser, 'manage_engine');
-            $res = ssaiInternalGet($ssaiInternalUrl . '/clear_cache', 4);
+            $res = ssaiInternalPost($ssaiInternalUrl . '/clear_cache', 4, $adminApiToken);
             if (!$res['ok']) {
                 sendJson(['ok' => false, 'error' => $res['error'] ?: 'Failed to clear cache'], 502);
             }
@@ -1068,7 +1273,7 @@ if (isset($_GET['api'])) {
 
         if ($api === 'reload') {
             requirePerm($currentUser, 'manage_engine');
-            $res = ssaiInternalGet($ssaiInternalUrl . '/reload', 3);
+            $res = ssaiInternalPost($ssaiInternalUrl . '/reload', 3, $adminApiToken);
             if (!$res['ok']) {
                 sendJson(['ok' => false, 'error' => $res['error'] ?: 'Failed to reload engine'], 502);
             }
@@ -1143,7 +1348,9 @@ if (isset($_GET['api'])) {
                 $wasActiveAdmin = ($existing['role'] === 'admin' && $existing['enabled']);
                 $willRemainActiveAdmin = ($role === 'admin' && $enabled);
                 if ($wasActiveAdmin && !$willRemainActiveAdmin) {
-                    $otherAdmins = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != " . (int)$editId)->fetchColumn();
+                    $stmtAdmins = $pdo->prepare("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?");
+                    $stmtAdmins->execute([$editId]);
+                    $otherAdmins = (int)$stmtAdmins->fetchColumn();
                     if ($otherAdmins === 0) {
                         throw new RuntimeException('Cannot remove or disable the last enabled administrator.');
                     }
@@ -1255,7 +1462,9 @@ if (isset($_GET['api'])) {
             }
             $nextEnabled = !$target['enabled'];
             if (!$nextEnabled && $target['role'] === 'admin') {
-                $otherAdmins = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != " . (int)$targetId)->fetchColumn();
+                $stmtAdmins = $pdo->prepare("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?");
+                $stmtAdmins->execute([$targetId]);
+                $otherAdmins = (int)$stmtAdmins->fetchColumn();
                 if ($otherAdmins === 0) {
                     throw new RuntimeException('Cannot disable the last enabled administrator.');
                 }
@@ -1277,7 +1486,9 @@ if (isset($_GET['api'])) {
                 throw new RuntimeException('You cannot delete your own account.');
             }
             if ($target['role'] === 'admin' && $target['enabled']) {
-                $otherAdmins = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != " . (int)$targetId)->fetchColumn();
+                $stmtAdmins = $pdo->prepare("SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?");
+                $stmtAdmins->execute([$targetId]);
+                $otherAdmins = (int)$stmtAdmins->fetchColumn();
                 if ($otherAdmins === 0) {
                     throw new RuntimeException('Cannot delete the last enabled administrator.');
                 }
@@ -1300,11 +1511,18 @@ if (!$currentUser) {
         $username = strtolower(trim((string)($_POST['username'] ?? '')));
         $password = (string)($_POST['password'] ?? '');
 
-        if ($sqliteEnabled && $pdo) {
+        $loginIp = getControlClientIp($panel);
+        $retryAfter = checkLoginRateLimit($pdo, $loginIp, $username);
+        if ($retryAfter > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $retryAfter);
+            $error = 'Too many failed login attempts. Try again in ' . ceil($retryAfter / 60) . ' minute(s).';
+        } elseif ($sqliteEnabled && $pdo) {
             $stmt = $pdo->prepare('SELECT id, username, password_hash, enabled FROM users WHERE username = ? LIMIT 1');
             $stmt->execute([$username]);
             $row = $stmt->fetch();
             if ($row && !empty($row['enabled']) && password_verify($password, (string)$row['password_hash'])) {
+                clearLoginFailures($pdo, $loginIp, $username);
                 session_regenerate_id(true);
                 $_SESSION['authenticated'] = true;
                 $_SESSION['auth_user_id'] = (int)$row['id'];
@@ -1314,16 +1532,19 @@ if (!$currentUser) {
                 recordAudit($pdo, ['username' => $row['username']], 'login', '', 'Authenticated via SQLite ACL');
                 redirectSelf();
             }
+            recordLoginFailure($pdo, $loginIp, $username);
             $error = $row && empty($row['enabled'])
                 ? 'This user account is disabled.'
                 : 'Invalid username or password.';
         } else {
             if (hash_equals(strtolower((string)$panel['username']), $username) && password_verify($password, (string)$panel['password_hash'])) {
+                clearLoginFailures($pdo, $loginIp, $username);
                 session_regenerate_id(true);
                 $_SESSION['authenticated'] = true;
                 $_SESSION['auth_username'] = (string)$panel['username'];
                 redirectSelf();
             }
+            recordLoginFailure($pdo, $loginIp, $username);
             $error = 'Invalid username or password.';
         }
     }
@@ -1451,7 +1672,11 @@ tr:last-child td{border-bottom:0}
     <button type="button" class="secondary sm hidden" id="btn_reload_engine">Reload Engine</button>
     <button type="button" class="secondary sm hidden" id="btn_clear_cache">Clear Ad Cache</button>
     <button type="button" class="secondary sm hidden" id="btn_change_pw">Password</button>
-    <a class="btn secondary sm" href="?logout=1">Log out</a>
+    <form method="post" style="margin:0;display:inline">
+      <input type="hidden" name="csrf" value="<?=h(csrfToken())?>">
+      <input type="hidden" name="action" value="logout">
+      <button type="submit" class="secondary sm">Log out</button>
+    </form>
   </div>
 </header>
 
@@ -1580,7 +1805,7 @@ tr:last-child td{border-bottom:0}
             </div>
             <div>
               <label for="f_ga4_secret">API secret</label>
-              <input name="ga4_api_secret" id="f_ga4_secret" autocomplete="off">
+              <input name="ga4_api_secret" id="f_ga4_secret" autocomplete="off" placeholder="Leave blank to keep existing">
             </div>
           </div>
         </div>
@@ -2044,6 +2269,7 @@ tr:last-child td{border-bottom:0}
     el('f_preroll_cooldown_sec').value = '900';
     el('f_ga4_id').value = '';
     el('f_ga4_secret').value = '';
+    el('f_ga4_secret').placeholder = 'Optional GA4 API secret';
     el('f_enabled').checked = true;
     syncConditionalFields();
     applyAclChrome();
@@ -2075,7 +2301,8 @@ tr:last-child td{border-bottom:0}
     el('f_preroll_cooldown_enabled').checked = cdEnabled;
     el('f_preroll_cooldown_sec').value = cdEnabled ? String(out.preroll_cooldown_sec > 0 ? out.preroll_cooldown_sec : 900) : '900';
     el('f_ga4_id').value = out.ga4_measurement_id || '';
-    el('f_ga4_secret').value = out.ga4_api_secret || '';
+    el('f_ga4_secret').value = '';
+    el('f_ga4_secret').placeholder = out.ga4_secret_set ? 'Configured (leave blank to keep)' : 'Optional GA4 API secret';
     el('f_enabled').checked = out.enabled !== false;
     syncConditionalFields();
     applyAclChrome();

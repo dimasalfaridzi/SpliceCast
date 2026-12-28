@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS ad_events (
 CREATE INDEX IF NOT EXISTS idx_ad_events_station_created ON ad_events (station, created_at);
 CREATE INDEX IF NOT EXISTS idx_ad_events_created ON ad_events (created_at);
 
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key_hash TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  first_attempt_ts INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS hourly_stats (
   bucket_hour TEXT NOT NULL,
   station TEXT NOT NULL,

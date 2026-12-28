@@ -6,45 +6,54 @@ const {
   ffmpegCapabilities,
 } = require('../config/env');
 const { validatePreparedAacFrames } = require('./adts');
+const { ffmpegSemaphore, trackChildProcess } = require('./concurrency');
 
 const validatedSilenceCache = new Map(); // silenceCacheKey -> Buffer[]
+const MAX_VALIDATED_SILENCE_ENTRIES = 32;
 
-function runFfmpegToBuffer(args, timeoutMs = 15000) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('ffmpeg', args);
-    const chunks = [];
-    let err = '';
-    let settled = false;
+async function runFfmpegToBuffer(args, timeoutMs = 15000) {
+  const release = await ffmpegSemaphore.acquire(timeoutMs);
+  try {
+    return await new Promise((resolve, reject) => {
+      const proc = trackChildProcess(spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] }));
+      const chunks = [];
+      let err = '';
+      let settled = false;
 
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { proc.kill('SIGKILL'); } catch (_) {}
-      reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { proc.kill('SIGKILL'); } catch (_) {}
+        reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
-    proc.stdout.on('data', (d) => chunks.push(d));
-    proc.stderr.on('data', (d) => (err += d.toString()));
+      proc.stdout.on('data', (d) => chunks.push(d));
+      proc.stderr.on('data', (d) => {
+        if (err.length < 8192) err += d.toString();
+      });
 
-    proc.on('error', (e) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(e);
+      proc.on('error', (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      });
+
+      proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve(Buffer.concat(chunks));
+        } else {
+          console.error('ffmpeg failed:', err.trim());
+          reject(new Error(`ffmpeg exited with code ${code}`));
+        }
+      });
     });
-
-    proc.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) {
-        resolve(Buffer.concat(chunks));
-      } else {
-        console.error('ffmpeg failed:', err);
-        reject(new Error(`ffmpeg exited with code ${code}`));
-      }
-    });
-  });
+  } finally {
+    release();
+  }
 }
 
 async function generateValidatedEncodedAacSilence(profile, targetMs = 200) {
@@ -100,6 +109,11 @@ async function generateValidatedEncodedAacSilence(profile, targetMs = 200) {
     const validation = validatePreparedAacFrames(buf, profile);
     if (!validation.ok || validation.frames.length === 0) {
       return null;
+    }
+    while (validatedSilenceCache.size >= MAX_VALIDATED_SILENCE_ENTRIES) {
+      const oldest = validatedSilenceCache.keys().next().value;
+      if (oldest === undefined) break;
+      validatedSilenceCache.delete(oldest);
     }
     validatedSilenceCache.set(silenceKey, validation.frames);
     return validation.frames;

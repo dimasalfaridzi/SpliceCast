@@ -2,6 +2,7 @@
 
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const { URL } = require('url');
 const {
   SPLICECAST_VERSION,
@@ -14,6 +15,7 @@ const {
   MAX_PREPARED_ORIGIN_MS,
   MAX_PREPARED_ORIGIN_BYTES,
   ORIGIN_RECONNECT_MAX_MS,
+  MAX_LISTENERS,
   ENABLE_VALIDATED_AAC_SILENCE,
   originHttpAgent,
   originHttpsAgent,
@@ -24,7 +26,12 @@ const {
   findOutputByPublicPath,
   resolveOriginUrl,
 } = require('../config/runtime-config');
-const { isPublicIp } = require('../security/ssrf');
+const { isPublicIp, validateOutboundUrl } = require('../security/ssrf');
+const {
+  formatIpForStorage,
+  formatUaForStorage,
+  sanitizeUrlForDisplay,
+} = require('../security/privacy');
 const { extractListenerContext } = require('../context/listener-context');
 const {
   AdtsParser,
@@ -50,6 +57,7 @@ const { aacDiagnostics, logSpliceDiagnostics } = require('./diagnostics');
 const {
   sqliteTelemetry,
   activeListenersByOutput,
+  getTotalActiveListeners,
   recordOutputConnect,
   recordOutputAdPlay,
   recordOutputVastNoFill,
@@ -61,6 +69,17 @@ const { makeGaClientId, sendGa4Event } = require('../telemetry/ga4');
 
 // Per-output + listener pre-roll cooldown map: station|ip|ua -> { ts, expiresAt }
 const preRollCooldowns = new Map();
+const MAX_PREROLL_COOLDOWN_ENTRIES = 50000;
+
+function setPrerollCooldown(key, entry) {
+  if (preRollCooldowns.has(key)) preRollCooldowns.delete(key);
+  while (preRollCooldowns.size >= MAX_PREROLL_COOLDOWN_ENTRIES) {
+    const oldest = preRollCooldowns.keys().next().value;
+    if (oldest === undefined) break;
+    preRollCooldowns.delete(oldest);
+  }
+  preRollCooldowns.set(key, entry);
+}
 
 setInterval(() => {
   const now = Date.now();
@@ -90,6 +109,11 @@ function handleListenStream(req, res, url) {
     return res.end('Not found');
   }
 
+  if (MAX_LISTENERS > 0 && getTotalActiveListeners() >= MAX_LISTENERS) {
+    res.writeHead(503, { 'Content-Type': 'text/plain' });
+    return res.end('Server at listener capacity');
+  }
+
   const profileKey = `managed:${station}:${mountPath}`;
   const cachedProfile = getCachedStreamProfile(profileKey);
   if (cachedProfile) {
@@ -97,7 +121,6 @@ function handleListenStream(req, res, url) {
     return;
   }
 
-  // Never block initial listener connect on ffprobe: connect immediately and probe in background
   const immediateProfile = buildStreamCodecProfile(null, null, {
     codec: 'mp3',
     sample_rate: 44100,
@@ -115,7 +138,14 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
     clientRes.end('Output origin not configured');
     return;
   }
-  const originUrl = new URL(resolvedOrigin);
+  let originUrl;
+  try {
+    originUrl = new URL(resolvedOrigin);
+  } catch (_) {
+    clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+    clientRes.end('Invalid origin URL');
+    return;
+  }
 
   let originProfile = profile;
   let isAac = (originProfile.codec || '').toLowerCase() === 'aac';
@@ -125,7 +155,6 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
   let originAdtsHeader = null;
   let latestOriginTitle = '';
 
-  // Make-before-break prepared origin frame queue (bounded)
   let preparedOriginFrames = [];
   let preparedOriginBytes = 0;
   let preparedOriginMs = 0;
@@ -180,6 +209,8 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
   const listenerCtx = extractListenerContext(clientReq);
   const clientIp = listenerCtx.clientIp;
   const userAgent = listenerCtx.userAgent;
+  const storedIp = formatIpForStorage(clientIp);
+  const storedUa = formatUaForStorage(userAgent);
   const referer = listenerCtx.refererUrl || '';
   const clientId = makeGaClientId(clientIp, userAgent);
   const geo = listenerCtx.ipGeo;
@@ -187,7 +218,6 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
   let gaFinalized = false;
   let totalAdsInjected = 0;
 
-  // Clean upstream headers sent to origin stream (never forward CF-Connecting-IP upstream)
   const baseOriginHeaders = {
     'User-Agent': userAgent || `Mozilla/5.0 (compatible; SpliceCast/${SPLICECAST_VERSION})`,
     'Accept': '*/*',
@@ -215,10 +245,10 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
   }
 
   recordOutputConnect(station);
-  console.log(`🎧 Listener connected: ${station} (${clientIp}) -> ${originUrl.toString()}`);
+  console.log(`🎧 Listener connected: ${station} (${storedIp || 'redacted'}) -> ${sanitizeUrlForDisplay(originUrl.toString())}`);
   const connId = registerActiveListener(station, {
-    ip: clientIp,
-    user_agent: userAgent,
+    ip: storedIp,
+    user_agent: storedUa,
     connected_at: new Date(connectTimeMs).toISOString(),
     connect_time_ms: connectTimeMs,
     city: listenerCtx.city || '',
@@ -314,7 +344,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
     params: {
       station,
       mount: mountPath,
-      user_agent: userAgent,
+      user_agent: storedUa,
       ssai_country: listenerCtx.country || geo.country,
       ssai_region: listenerCtx.province || geo.region,
       ssai_city: listenerCtx.city || geo.city,
@@ -337,8 +367,8 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
       duration_sec: durationSec,
       bytes_sent: bytesSent,
       ads_injected: totalAdsInjected,
-      ip: clientIp,
-      user_agent: userAgent,
+      ip: storedIp,
+      user_agent: storedUa,
       listener_id: listenerCtx.listenerId || '',
       city: listenerCtx.city || geo.city || '',
       province: listenerCtx.province || geo.region || '',
@@ -365,7 +395,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         duration_sec: durationSec,
         bytes_sent: bytesSent,
         end_reason: reason || 'client_close',
-        user_agent: userAgent,
+        user_agent: storedUa,
         ssai_country: listenerCtx.country || geo.country,
         ssai_region: listenerCtx.province || geo.region,
         ssai_city: listenerCtx.city || geo.city,
@@ -398,25 +428,45 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
     }, delayMs);
   }
 
-  function startOrigin(currentOriginUrl = originUrl, redirectDepth = 0) {
+  async function startOrigin(currentOriginUrl = originUrl, redirectDepth = 0) {
     if (ended) return;
 
+    let validated;
+    try {
+      validated = await validateOutboundUrl(currentOriginUrl.toString());
+    } catch (policyErr) {
+      console.error(`❌ Origin blocked by outbound policy for ${station} (${sanitizeUrlForDisplay(currentOriginUrl.toString())}): ${policyErr.message}`);
+      if (!headersSent && !clientRes.writableEnded && !clientRes.destroyed) {
+        clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+        clientRes.end('Origin rejected by outbound security policy');
+      }
+      cleanupClientSession('origin_policy_rejected');
+      return;
+    }
+
+    if (ended) return;
+
+    const safeUrl = validated.url;
+    const isHttps = safeUrl.protocol === 'https:';
+    const bareHost = safeUrl.hostname.replace(/^\[|\]$/g, '');
     const reqHeaders = {
       ...baseOriginHeaders,
-      Host: currentOriginUrl.host,
+      Host: safeUrl.host,
     };
 
     const originOptions = {
       method: 'GET',
-      protocol: currentOriginUrl.protocol,
-      hostname: currentOriginUrl.hostname,
-      port: currentOriginUrl.port || (currentOriginUrl.protocol === 'https:' ? 443 : 80),
-      path: currentOriginUrl.pathname + currentOriginUrl.search,
+      protocol: safeUrl.protocol,
+      hostname: bareHost,
+      port: safeUrl.port || (isHttps ? 443 : 80),
+      path: safeUrl.pathname + safeUrl.search,
       headers: reqHeaders,
-      agent: currentOriginUrl.protocol === 'https:' ? originHttpsAgent : originHttpAgent,
+      agent: isHttps ? originHttpsAgent : originHttpAgent,
+      ...(validated.lookup ? { lookup: validated.lookup } : {}),
+      ...(isHttps && !net.isIP(bareHost) ? { servername: bareHost } : {}),
     };
 
-    originReq = (currentOriginUrl.protocol === 'https:' ? https : http).request(
+    originReq = (isHttps ? https : http).request(
       originOptions,
       (originRes) => {
         if (originReq) {
@@ -424,8 +474,17 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         }
 
         if ([301, 302, 303, 307, 308].includes(originRes.statusCode) && originRes.headers.location && redirectDepth < 3) {
-          const nextUrl = new URL(originRes.headers.location, currentOriginUrl);
-          console.log(`↪️ Origin redirect (${originRes.statusCode}) for ${station}: ${currentOriginUrl.toString()} -> ${nextUrl.toString()}`);
+          let nextUrl;
+          try {
+            nextUrl = new URL(originRes.headers.location, safeUrl);
+          } catch (_) {
+            originRes.resume();
+            cleanupClientSession('invalid_origin_redirect');
+            return;
+          }
+          console.log(
+            `↪️ Origin redirect (${originRes.statusCode}) for ${station}: ${sanitizeUrlForDisplay(safeUrl.toString())} -> ${sanitizeUrlForDisplay(nextUrl.toString())}`
+          );
           originRes.resume();
           startOrigin(nextUrl, redirectDepth + 1);
           return;
@@ -433,7 +492,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
 
         if (originRes.statusCode !== 200) {
           console.error(
-            `❌ Origin unavailable for ${station} (${currentOriginUrl.toString()}): HTTP ${originRes.statusCode}, content-type=${originRes.headers['content-type'] || 'none'}, location=${originRes.headers.location || 'none'}`
+            `❌ Origin unavailable for ${station} (${sanitizeUrlForDisplay(safeUrl.toString())}): HTTP ${originRes.statusCode}, content-type=${originRes.headers['content-type'] || 'none'}`
           );
           if (!headersSent) {
             clientRes.writeHead(originRes.statusCode || 502, { 'Content-Type': 'text/plain' });
@@ -499,10 +558,10 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
 
             if (stationCooldownMs <= 0 || !lastPreroll || (nowMs - lastPreroll >= stationCooldownMs)) {
               console.log(
-                `🎬 Pre-roll triggered for ${station} listener (IP=${clientIp}, vast=${prerollCfg.mode}, cooldown=${prerollCfg.cooldownSec}s)`
+                `🎬 Pre-roll triggered for ${station} listener (IP=${storedIp || 'redacted'}, vast=${prerollCfg.mode}, cooldown=${prerollCfg.cooldownSec}s)`
               );
               if (stationCooldownMs > 0) {
-                preRollCooldowns.set(cooldownKey, { ts: nowMs, expiresAt: nowMs + stationCooldownMs });
+                setPrerollCooldown(cooldownKey, { ts: nowMs, expiresAt: nowMs + stationCooldownMs });
               }
 
               playingAd = true;
@@ -518,7 +577,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
                 station,
                 trigger_type: 'preroll',
                 outcome: 'skipped_cooldown',
-                listener_ip: clientIp,
+                listener_ip: storedIp,
                 reason: `cooldown_${remainSec}s_remaining`,
               });
               if (lastPreroll > 0) {
@@ -538,17 +597,13 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
               const syncOffset = findMp3SyncOffset(audioSlice);
               if (syncOffset < 0) {
                 mp3SyncSkippedBytes += audioSlice.length;
-                if (mp3SyncSkippedBytes < 8192) {
-                  return;
-                }
+                if (mp3SyncSkippedBytes < 8192) return;
                 needsMp3Sync = false;
                 mp3SyncSkippedBytes = 0;
               } else {
                 needsMp3Sync = false;
                 mp3SyncSkippedBytes = 0;
-                if (syncOffset > 0) {
-                  audioSlice = audioSlice.subarray(syncOffset);
-                }
+                if (syncOffset > 0) audioSlice = audioSlice.subarray(syncOffset);
                 if (!audioSlice.length) return;
               }
             }
@@ -587,9 +642,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
             const frame = frames[idx];
             const hdr = headers[idx];
             captureOriginAdtsHeader(hdr);
-            if (!adtsTemplate) {
-              adtsTemplate = getAdtsHeaderInfoFromFrame(frame);
-            }
+            if (!adtsTemplate) adtsTemplate = getAdtsHeaderInfoFromFrame(frame);
             writeAudioWithMetaOut(clientRes, frame, icyOutCtx);
           }
         }
@@ -614,16 +667,14 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
             }
 
             if (!hasMetaIn) {
-              const audioSlice = chunk.subarray(offset);
-              forwardAudioChunk(audioSlice);
+              forwardAudioChunk(chunk.subarray(offset));
               offset = chunk.length;
               continue;
             }
 
             if (bytesUntilMetaIn > 0) {
               const n = Math.min(bytesUntilMetaIn, left);
-              const audioSlice = chunk.subarray(offset, offset + n);
-              forwardAudioChunk(audioSlice);
+              forwardAudioChunk(chunk.subarray(offset, offset + n));
               offset += n;
               bytesUntilMetaIn -= n;
             } else {
@@ -646,9 +697,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
               inMetaBuf = Buffer.concat([inMetaBuf, chunk.subarray(offset, offset + take)]);
               offset += take;
 
-              if (inMetaBuf.length < inMetaLen) {
-                break;
-              }
+              if (inMetaBuf.length < inMetaLen) break;
 
               const text = decodeLatin1(inMetaBuf).replace(/\0+$/, '');
               readingMetaIn = false;
@@ -671,13 +720,9 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
 
                   if (!hasSeenNormalTitle) {
                     metaBreakArmed = false;
-                    console.log(
-                      `⏭️ Ignoring sticky break metadata "${titleRaw}" for ${station} (waiting for normal program metadata first)`
-                    );
+                    console.log(`⏭️ Ignoring sticky break metadata "${titleRaw}" for ${station}`);
                   } else if (!inCooldown && !inGuardWindow && metaBreakArmed && !playingAd && !decidingAd) {
-                    console.log(
-                      `💥 Inline metadata break for ${station} cue="${cueMatch.matchedCue}" (duration=${breakDurSec}s)`
-                    );
+                    console.log(`💥 Inline metadata break for ${station} cue="${cueMatch.matchedCue}" (duration=${breakDurSec}s)`);
                     decidingAd = true;
                     metaBreakArmed = false;
                     lastBreakTriggerTimeMs = now;
@@ -689,15 +734,11 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
                   }
 
                   latestOriginTitle = titleRaw;
-                  if (!playingAd) {
-                    icyOutCtx.currentStreamTitle = titleRaw;
-                  }
+                  if (!playingAd) icyOutCtx.currentStreamTitle = titleRaw;
                 } else {
                   hasSeenNormalTitle = true;
                   latestOriginTitle = titleRaw;
-                  if (!playingAd) {
-                    icyOutCtx.currentStreamTitle = titleRaw;
-                  }
+                  if (!playingAd) icyOutCtx.currentStreamTitle = titleRaw;
                   skipUntilPostBreak = false;
                   metaBreakArmed = true;
                   currentBreakEndMs = 0;
@@ -729,9 +770,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
 
     originReq.setTimeout(6000, () => {
       console.warn(`⏱️ Origin connect timeout for ${station}`);
-      if (originReq) {
-        originReq.destroy(new Error('Origin connect timeout'));
-      }
+      if (originReq) originReq.destroy(new Error('Origin connect timeout'));
     });
 
     originReq.on('error', (err) => {
@@ -767,9 +806,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
             clearTimeout(timer);
             timer = null;
           }
-          if (cancelAdPacing === done) {
-            cancelAdPacing = null;
-          }
+          if (cancelAdPacing === done) cancelAdPacing = null;
           resolve();
         };
         cancelAdPacing = done;
@@ -811,7 +848,6 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
     try {
       if (ended) return;
 
-      // Spread out VAST/FFmpeg spikes when >5 listeners hit a simultaneous mid-roll break
       if (trigger !== 'preroll') {
         const stationListeners = activeListenersByOutput.get(station);
         if (stationListeners && stationListeners.size > 5) {
@@ -821,9 +857,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
       }
 
       let effectiveProfile = (profileKey && getCachedStreamProfile(profileKey)) || originProfile || profile;
-      if (originAdtsHeader) {
-        effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
-      }
+      if (originAdtsHeader) effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
 
       if (trigger === 'preroll' && isAac && !effectiveProfile.verified_from_ffprobe && !effectiveProfile.verified_from_adts) {
         await Promise.race([
@@ -832,16 +866,14 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         ]);
         if (ended || clientRes.writableEnded || clientRes.destroyed) return;
         effectiveProfile = (profileKey && getCachedStreamProfile(profileKey)) || originProfile || profile;
-        if (originAdtsHeader) {
-          effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
-        }
+        if (originAdtsHeader) effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
         if (!effectiveProfile.verified_from_ffprobe && !effectiveProfile.verified_from_adts) {
           aacDiagnostics.skipped_unverified_config++;
           sqliteTelemetry.recordAdEvent({
             station,
             trigger_type: trigger,
             outcome: 'skipped_unverified',
-            listener_ip: clientIp,
+            listener_ip: storedIp,
             reason: 'unverified_aac_config',
           });
           console.warn(`⏭️ [${station}] Skipping pre-roll: origin AAC codec config unverified within ${PREROLL_PROBE_WAIT_MS}ms`);
@@ -851,9 +883,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
 
       const decision = await decideAdForListener(clientReq, station, trigger);
       effectiveProfile = (profileKey && getCachedStreamProfile(profileKey)) || effectiveProfile;
-      if (originAdtsHeader) {
-        effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
-      }
+      if (originAdtsHeader) effectiveProfile = mergeAdtsIntoProfile(effectiveProfile, originAdtsHeader);
       if (effectiveProfile && (effectiveProfile.codec || '').toLowerCase() === 'aac' && !isAac) {
         isAac = true;
         originProfile = effectiveProfile;
@@ -863,8 +893,13 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
       let adBuf = null;
       const beforeIncompatCount = aacDiagnostics.skipped_incompatible_encoder;
       if (decision && decision.action === 'ad' && decision.ad_url) {
-        console.log(`🎧 Preparing ${trigger}-triggered ad: ${decision.ad_url}`);
-        adBuf = await fetchAdToBuffer(decision.ad_url, effectiveProfile, station, mountPath, decision.creative_id);
+        console.log(`🎧 Preparing ${trigger}-triggered ad: ${sanitizeUrlForDisplay(decision.ad_url)}`);
+        try {
+          adBuf = await fetchAdToBuffer(decision.ad_url, effectiveProfile, station, mountPath, decision.creative_id);
+        } catch (mediaErr) {
+          console.warn(`⚠️ Ad media preparation failed for ${station} (bypassing safely): ${mediaErr.message}`);
+          adBuf = null;
+        }
       }
 
       if (!adBuf || adBuf.length === 0) {
@@ -876,8 +911,8 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
           outcome: isIncompatSkip ? 'skipped_incompatible' : 'no_fill',
           provider: decision && decision.provider ? decision.provider : '',
           creative_id: decision && decision.creative_id ? decision.creative_id : '',
-          ad_url: decision && decision.ad_url ? decision.ad_url : '',
-          listener_ip: clientIp,
+          ad_url: decision && decision.ad_url ? sanitizeUrlForDisplay(decision.ad_url) : '',
+          listener_ip: storedIp,
           reason: isIncompatSkip ? 'incompatible_encoder_no_libfdk' : ((decision && decision.reason) || 'empty_or_no_fill'),
         });
         console.log(`ℹ️ No ad decision or playable buffer for ${trigger}-triggered break, bypassing`);
@@ -901,11 +936,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         const parsedAd = parseAllAdtsFramesDetailed(adBuf);
         adFrameItems = parsedAd.frames.map((buf, idx) => {
           const hdr = parsedAd.headers[idx];
-          return {
-            buf,
-            header: hdr,
-            durationMs: computeAacFrameDurationMs(effectiveProfile, hdr),
-          };
+          return { buf, header: hdr, durationMs: computeAacFrameDurationMs(effectiveProfile, hdr) };
         });
         if (adFrameItems.length === 0) {
           console.warn(`⚠️ [${station}] Prepared AAC ad contained zero valid ADTS frames; bypassing`);
@@ -928,8 +959,8 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         provider: decision.provider || 'primary',
         creative_id: decision.creative_id || '',
         duration_sec: decision.duration_sec || (totalAdDurationMs > 0 ? Math.round(totalAdDurationMs / 1000) : 0),
-        ad_url: decision.ad_url || '',
-        listener_ip: clientIp,
+        ad_url: decision.ad_url ? sanitizeUrlForDisplay(decision.ad_url) : '',
+        listener_ip: storedIp,
         reason: 'ok',
       });
       const savedTitle = icyOutCtx.currentStreamTitle;
@@ -944,10 +975,10 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
           station,
           mount: mountPath,
           trigger,
-          ad_url: decision.ad_url,
+          ad_url: sanitizeUrlForDisplay(decision.ad_url),
           duration_sec: decision.duration_sec || 0,
           campaign_id: decision.campaign_id || undefined,
-          user_agent: userAgent,
+          user_agent: storedUa,
           referer: referer || undefined,
           ssai_country: listenerCtx.country || geo.country,
           ssai_region: listenerCtx.province || geo.region,
@@ -981,21 +1012,11 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
       let adMediaDeliveredMs = 0;
 
       function emitAdProgressMilestones(bytesWritten) {
-        if (bytesWritten > 0 && !firedBeacons.has('start')) {
-          emitMilestone('start', trk.start);
-        }
-        if (bytesWritten >= impressionByteThreshold && !firedBeacons.has('impression')) {
-          emitMilestone('impression', trk.impression);
-        }
-        if (bytesWritten >= Math.round(totalAdBytes * 0.25) && !firedBeacons.has('firstQuartile')) {
-          emitMilestone('firstQuartile', trk.firstquartile || trk.firstQuartile);
-        }
-        if (bytesWritten >= Math.round(totalAdBytes * 0.50) && !firedBeacons.has('midpoint')) {
-          emitMilestone('midpoint', trk.midpoint);
-        }
-        if (bytesWritten >= Math.round(totalAdBytes * 0.75) && !firedBeacons.has('thirdQuartile')) {
-          emitMilestone('thirdQuartile', trk.thirdquartile || trk.thirdQuartile);
-        }
+        if (bytesWritten > 0 && !firedBeacons.has('start')) emitMilestone('start', trk.start);
+        if (bytesWritten >= impressionByteThreshold && !firedBeacons.has('impression')) emitMilestone('impression', trk.impression);
+        if (bytesWritten >= Math.round(totalAdBytes * 0.25) && !firedBeacons.has('firstQuartile')) emitMilestone('firstQuartile', trk.firstquartile || trk.firstQuartile);
+        if (bytesWritten >= Math.round(totalAdBytes * 0.50) && !firedBeacons.has('midpoint')) emitMilestone('midpoint', trk.midpoint);
+        if (bytesWritten >= Math.round(totalAdBytes * 0.75) && !firedBeacons.has('thirdQuartile')) emitMilestone('thirdQuartile', trk.thirdquartile || trk.thirdQuartile);
       }
 
       async function paceAfterWrite(bytesWritten) {
@@ -1003,9 +1024,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         const targetElapsedMs = ((bytesWritten - burstBytes) / bytesPerSec) * 1000;
         const actualElapsedMs = Date.now() - adStreamStartMs;
         const waitMs = Math.round(targetElapsedMs - actualElapsedMs);
-        if (waitMs >= 15) {
-          await waitPacedMs(waitMs);
-        }
+        if (waitMs >= 15) await waitPacedMs(waitMs);
       }
 
       async function paceAacFrameByMediaDuration() {
@@ -1013,9 +1032,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
         const targetElapsedMs = adMediaDeliveredMs - burstMs;
         const actualElapsedMs = Number(process.hrtime.bigint() - adStartNs) / 1e6;
         const waitMs = Math.round(targetElapsedMs - actualElapsedMs);
-        if (waitMs >= 15) {
-          await waitPacedMs(waitMs);
-        }
+        if (waitMs >= 15) await waitPacedMs(waitMs);
       }
 
       const vastDurationSec = decision.duration_sec || 0;
@@ -1048,9 +1065,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
             prepareStartedAtMs = Date.now();
             clearPreparedOriginBuffer();
             if (adtsParser) adtsParser.reset();
-            if (!originReq && !reconnectTimer) {
-              startOrigin();
-            }
+            if (!originReq && !reconnectTimer) startOrigin();
           }
 
           await paceAacFrameByMediaDuration();
@@ -1143,10 +1158,7 @@ function proxyWithBreakDetectionAndInlineAd(clientReq, clientRes, station, mount
             mp3SyncSkippedBytes = 0;
           }
         }
-
-        if (!originReq && !reconnectTimer) {
-          startOrigin();
-        }
+        if (!originReq && !reconnectTimer) startOrigin();
       }
     }
   }

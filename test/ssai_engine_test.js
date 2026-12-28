@@ -74,8 +74,11 @@ fs.writeFileSync(testCfgFile, JSON.stringify({
   },
 }));
 
+const TEST_ADMIN_TOKEN = 'test-admin-secret-token-12345';
 process.env.SSAI_TEST_EXPORT = '1';
 process.env.SSAI_CONFIG_FILE = testCfgFile;
+process.env.SPLICECAST_ADMIN_TOKEN = TEST_ADMIN_TOKEN;
+process.env.SPLICECAST_PRIVACY_IP_MODE = 'full';
 const engine = require('../index.js');
 
 let passed = 0;
@@ -153,6 +156,7 @@ async function testAsync(name, fn) {
         }),
         '203.0.113.88'
       );
+      // With only loopback trusted, right-to-left XFF stops at the rightmost untrusted hop (172.68.1.1).
       assert.strictEqual(
         engine.getRealClientIp({
           headers: {
@@ -161,7 +165,7 @@ async function testAsync(name, fn) {
           },
           socket: { remoteAddress: '127.0.0.1' },
         }),
-        '198.51.100.22'
+        '172.68.1.1'
       );
     });
 
@@ -458,13 +462,17 @@ async function testAsync(name, fn) {
     // -----------------------------------------------------------------------
     console.log('\n--- 11. HTTP Endpoints Integration ---');
 
-    function invokeServer(urlPath) {
+    function invokeServer(urlPath, options = {}) {
       return new Promise((resolve) => {
         const req = {
           url: urlPath,
-          method: 'GET',
-          headers: { host: 'localhost:9000' },
-          socket: { remoteAddress: '127.0.0.1' },
+          method: options.method || 'GET',
+          headers: {
+            host: 'localhost:9000',
+            ...(options.auth !== false ? { authorization: `Bearer ${TEST_ADMIN_TOKEN}` } : {}),
+            ...(options.headers || {}),
+          },
+          socket: { remoteAddress: options.remoteAddress || '127.0.0.1' },
         };
         let statusCode = 200;
         const headers = {};
@@ -491,20 +499,20 @@ async function testAsync(name, fn) {
       });
     }
 
-    await testAsync('/health returns ok, service splicecast, version 1.0.0 & stats maps', async () => {
+    await testAsync('/health returns ok, service splicecast, version 1.0.1 & stats maps', async () => {
       const r = await invokeServer('/health');
       assert.strictEqual(r.statusCode, 200);
       const body = JSON.parse(r.body);
       assert.strictEqual(body.status, 'ok');
       assert.strictEqual(body.service, 'splicecast');
-      assert.strictEqual(body.version, '1.0.0');
+      assert.strictEqual(body.version, '1.0.1');
       assert.strictEqual(typeof body.total_active_listeners, 'number');
       assert(body.stats_by_output && typeof body.stats_by_output === 'object');
       assert(body.cache && typeof body.cache.ram_limit === 'number');
     });
 
     await testAsync('/outputs and /reload return configured outputs including vast_forward_params', async () => {
-      const rel = await invokeServer('/reload');
+      const rel = await invokeServer('/reload', { method: 'POST' });
       assert.strictEqual(rel.statusCode, 200);
       const relJson = JSON.parse(rel.body);
       assert.strictEqual(relJson.status, 'ok');
@@ -521,13 +529,13 @@ async function testAsync(name, fn) {
     });
 
     await testAsync('/trigger_break and /decision require explicit station/output; legacy routes return 404', async () => {
-      const tbMissing = await invokeServer('/trigger_break');
+      const tbMissing = await invokeServer('/trigger_break', { method: 'POST' });
       assert.strictEqual(tbMissing.statusCode, 400);
 
       const decMissing = await invokeServer('/decision');
       assert.strictEqual(decMissing.statusCode, 400);
 
-      const tb = await invokeServer('/trigger_break?station=example-station&dur=15');
+      const tb = await invokeServer('/trigger_break?station=example-station&dur=15', { method: 'POST' });
       assert.strictEqual(tb.statusCode, 200);
       const tbJson = JSON.parse(tb.body);
       assert.strictEqual(tbJson.ok, true);
@@ -550,10 +558,15 @@ async function testAsync(name, fn) {
 
     await testAsync('Stream proxy forwards 200 OK audio, follows 302 redirect, and cleans up listener count', async () => {
       const { EventEmitter } = require('events');
+      const dns = require('dns');
       const http = require('http');
       const https = require('https');
+      const origDnsLookup = dns.promises.lookup;
       const origHttpReq = http.request;
       const origHttpsReq = https.request;
+
+      // Stub DNS for offline/sandbox determinism while keeping SSRF checks active.
+      dns.promises.lookup = async () => [{ address: '1.1.1.2', family: 4 }];
 
       const audioPayload = Buffer.from([0xFF, 0xFB, 0x90, 0x00, 0x11, 0x22, 0x33, 0x44]);
       const capturedOutboundHeaders = [];
@@ -605,10 +618,10 @@ async function testAsync(name, fn) {
               resObj.headers = { 'content-type': 'application/xml' };
               resObj.setTimeout = () => {};
               cb(resObj);
-              process.nextTick(() => {
+              setTimeout(() => {
                 resObj.emit('data', noFillXml);
                 resObj.emit('end');
-              });
+              }, 5);
             });
           };
           return reqObj;
@@ -673,6 +686,7 @@ async function testAsync(name, fn) {
           engine.server.emit('request', clientReq, clientRes);
         });
       } finally {
+        dns.promises.lookup = origDnsLookup;
         http.request = origHttpReq;
         https.request = origHttpsReq;
       }

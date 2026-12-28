@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
@@ -9,9 +10,14 @@ const {
   ALLOW_AAC_PROFILE_MISMATCH,
   CACHE_DIR,
   CACHE_TTL_MS,
+  MAX_DISK_CACHE_BYTES,
+  MAX_AD_MEDIA_BYTES,
+  AD_FETCH_TIMEOUT_MS,
+  MAX_OUTBOUND_REDIRECTS,
   ffmpegCapabilities,
 } = require('../config/env');
-const { validateOutboundUrl } = require('../security/ssrf');
+const { fetchUrl } = require('../security/ssrf');
+const { sanitizeUrlForDisplay } = require('../security/privacy');
 const { aacDiagnostics } = require('../stream/diagnostics');
 const { parseAllAdtsFrames, validatePreparedAacFrames } = require('./adts');
 const { stripId3v2 } = require('./mp3');
@@ -49,18 +55,15 @@ function getAdMaterialCacheIdentity(adUrl, creativeId = null) {
   try {
     const u = new URL(adUrl);
 
-    // 1. Trusted Creative ID from VAST XML
     if (creativeId && /^[a-z0-9_-]{3,64}$/i.test(creativeId)) {
       return `creative:${creativeId}`;
     }
 
-    // 2. Static audio URL without query parameters
     if (!u.search && /\.(mp3|aac|m4a|ogg|wav)$/i.test(u.pathname)) {
       const hash = crypto.createHash('sha256').update(adUrl).digest('hex').slice(0, 32);
       return `url:${hash}`;
     }
 
-    // 3. Signed / ephemeral URL: preserve query parameters in identity hash
     const hash = crypto.createHash('sha256').update(adUrl).digest('hex').slice(0, 32);
     return `signed:${hash}`;
   } catch (_) {
@@ -73,6 +76,52 @@ function cacheKeyToPath(cacheKey) {
   const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
   return path.join(CACHE_DIR, `${hash}.bin`);
 }
+
+function pruneDiskCache() {
+  let removedExpired = 0;
+  let removedEvicted = 0;
+  try {
+    const now = Date.now();
+    const entries = [];
+    let totalBytes = 0;
+    for (const file of fs.readdirSync(CACHE_DIR)) {
+      if (!file.endsWith('.bin')) continue;
+      const full = path.join(CACHE_DIR, file);
+      try {
+        const st = fs.statSync(full);
+        if (!st.isFile()) continue;
+        if ((now - st.mtimeMs) >= CACHE_TTL_MS) {
+          fs.unlinkSync(full);
+          removedExpired++;
+          continue;
+        }
+        totalBytes += st.size;
+        entries.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+      } catch (_) {}
+    }
+
+    if (totalBytes > MAX_DISK_CACHE_BYTES) {
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const entry of entries) {
+        if (totalBytes <= MAX_DISK_CACHE_BYTES) break;
+        try {
+          fs.unlinkSync(entry.full);
+          totalBytes -= entry.size;
+          removedEvicted++;
+        } catch (_) {}
+      }
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('Disk cache prune error:', e.message);
+    }
+  }
+  return { removedExpired, removedEvicted };
+}
+
+setInterval(() => {
+  pruneDiskCache();
+}, 15 * 60 * 1000).unref();
 
 function clearAdCache() {
   const memEntries = adCache.size;
@@ -96,6 +145,24 @@ function clearAdCache() {
   }
 
   return { cleared_memory_entries: memEntries, cleared_disk_files: diskFilesCleared };
+}
+
+async function downloadMediaToTempFile(mediaUrl) {
+  const res = await fetchUrl(mediaUrl, {
+    timeoutMs: AD_FETCH_TIMEOUT_MS,
+    maxBytes: MAX_AD_MEDIA_BYTES,
+    maxRedirects: MAX_OUTBOUND_REDIRECTS,
+  });
+  if (!res.ok) {
+    throw new Error(`Ad media fetch returned HTTP ${res.status}`);
+  }
+  const buf = await res.buffer();
+  if (!buf || buf.length === 0) {
+    throw new Error('Ad media response was empty');
+  }
+  const tmpFile = path.join(os.tmpdir(), `splicecast-media-${crypto.randomBytes(12).toString('hex')}.tmp`);
+  await fs.promises.writeFile(tmpFile, buf, { mode: 0o600 });
+  return tmpFile;
 }
 
 async function fetchAdToBuffer(adUrl, profile, station, mountPath, creativeId = null) {
@@ -174,7 +241,7 @@ async function fetchAdToBuffer(adUrl, profile, station, mountPath, creativeId = 
           if (isTargetAac) {
             const diskCheck = validatePreparedAacFrames(fromDisk, profile);
             if (!diskCheck.ok) {
-              console.warn(`🗑️ Removing incompatible disk cached AAC ad (${diskCheck.reason}): ${diskPath}`);
+              console.warn(`🗑️ Removing incompatible disk cached AAC ad (${diskCheck.reason})`);
               await fs.promises.unlink(diskPath).catch(() => {});
             } else {
               setRamAdCache(cacheKey, fromDisk);
@@ -189,7 +256,6 @@ async function fetchAdToBuffer(adUrl, profile, station, mountPath, creativeId = 
         }
       } else {
         await fs.promises.unlink(diskPath).catch(() => {});
-        console.log(`🗑️ Expired disk cache removed: ${diskPath}`);
       }
     } catch (e) {
       if (e.code !== 'ENOENT') {
@@ -197,135 +263,141 @@ async function fetchAdToBuffer(adUrl, profile, station, mountPath, creativeId = 
       }
     }
 
-    await validateOutboundUrl(adUrl);
-
-    console.log(
-      `🎛️ Transcoding ad → ${targetCodec} ${brK}kbps / ${ch}ch @ ${sr}Hz (ext=${aacProfileName || 'n/a'}, core_sr=${profile.core_sample_rate || 'n/a'}, encoder=${encoderName})`
-    );
-
-    const baseArgs = [
-      '-hide_banner',
-      '-loglevel', 'error',
-      '-i', adUrl,
-      '-vn',
-      '-map', '0:a:0?',
-      '-ac', String(ch),
-      '-ar', String(sr),
-      '-map_metadata', '-1',
-    ];
-
-    let formatArgs;
-    if (targetCodec === 'mp3') {
-      formatArgs = [
-        '-codec:a', 'libmp3lame',
-        '-b:a', `${brK}k`,
-        '-write_xing', '0',
-        '-f', 'mp3',
-        'pipe:1',
-      ];
-    } else if (isTargetAac) {
-      if (ffmpegCapabilities.useFdkAac) {
-        formatArgs = [
-          '-codec:a', 'libfdk_aac',
-          '-profile:a', aacProfileName,
-          '-b:a', `${brK}k`,
-          '-afterburner', '1',
-          '-f', 'adts',
-          'pipe:1',
-        ];
-      } else {
-        formatArgs = [
-          '-codec:a', 'aac',
-          '-b:a', `${brK}k`,
-          '-f', 'adts',
-          'pipe:1',
-        ];
-      }
-    } else {
-      console.warn(`⚠️ Unknown target codec "${targetCodec}", falling back to MP3 for ad`);
-      formatArgs = [
-        '-codec:a', 'libmp3lame',
-        '-b:a', `${brK}k`,
-        '-write_xing', '0',
-        '-f', 'mp3',
-        'pipe:1',
-      ];
-    }
-
-    let buf;
+    // Download via Node's SSRF-pinned, TLS-verified, redirect-validating HTTP client
+    // before passing a local temp file to FFmpeg (restricted to file,pipe).
+    let tmpInputFile = '';
     try {
-      buf = await runFfmpegToBuffer([...baseArgs, ...formatArgs]);
-    } catch (ffmpegErr) {
-      if (formatArgs.includes('libfdk_aac')) {
-        if ((aacProfileName === 'aac_he' || aacProfileName === 'aac_he_v2') && !ALLOW_AAC_PROFILE_MISMATCH) {
-          aacDiagnostics.skipped_incompatible_encoder++;
-          console.warn(`⚠️ FFmpeg libfdk_aac failed for ${aacProfileName}; refusing incompatible AAC-LC fallback`);
-          return null;
-        }
-        console.warn('⚠️ FFmpeg libfdk_aac failed, retrying with native aac...');
-        ffmpegCapabilities.useFdkAac = false;
-        formatArgs = [
-          '-codec:a', 'aac',
-          '-b:a', `${brK}k`,
-          '-f', 'adts',
-          'pipe:1',
-        ];
-        buf = await runFfmpegToBuffer([...baseArgs, ...formatArgs]);
-      } else {
-        console.error('❌ FFmpeg transcode error for ad URL:', adUrl, ffmpegErr.message);
-        throw ffmpegErr;
-      }
-    }
+      tmpInputFile = await downloadMediaToTempFile(adUrl);
 
-    let cleaned = buf;
-    if (targetCodec === 'mp3') {
-      cleaned = stripId3v2(buf);
-    } else if (isTargetAac) {
-      const frames = parseAllAdtsFrames(buf);
-
-      if (frames.length === 0) {
-        console.warn('⚠️ No valid ADTS frames parsed from transcoded ad buffer; rejecting creative');
-        aacDiagnostics.rejected_ad_config_mismatch++;
-        return null;
-      }
-
-      let start = 0;
-      let end = frames.length;
-      if (frames.length > 4) {
-        start = 2;
-        end = frames.length - 1;
-      } else if (frames.length > 2) {
-        start = 1;
-        end = frames.length - 1;
-      }
-
-      cleaned = Buffer.concat(frames.slice(start, end));
       console.log(
-        `🧼 Trimmed ADTS ad frames: total=${frames.length}, used=${end - start}, dropped_head=${start}, dropped_tail=${frames.length - end}`
+        `🎛️ Transcoding ad → ${targetCodec} ${brK}kbps / ${ch}ch @ ${sr}Hz (ext=${aacProfileName || 'n/a'}, core_sr=${profile.core_sample_rate || 'n/a'}, encoder=${encoderName})`
       );
 
-      const validation = validatePreparedAacFrames(cleaned, profile);
-      if (!validation.ok) {
-        aacDiagnostics.rejected_ad_config_mismatch++;
-        console.warn(`⚠️ [${station}] Rejecting prepared AAC ad (${validation.reason})`);
-        return null;
+      const baseArgs = [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-protocol_whitelist', 'file,pipe',
+        '-i', tmpInputFile,
+        '-vn',
+        '-map', '0:a:0?',
+        '-ac', String(ch),
+        '-ar', String(sr),
+        '-map_metadata', '-1',
+      ];
+
+      let formatArgs;
+      if (targetCodec === 'mp3') {
+        formatArgs = [
+          '-codec:a', 'libmp3lame',
+          '-b:a', `${brK}k`,
+          '-write_xing', '0',
+          '-f', 'mp3',
+          'pipe:1',
+        ];
+      } else if (isTargetAac) {
+        if (ffmpegCapabilities.useFdkAac) {
+          formatArgs = [
+            '-codec:a', 'libfdk_aac',
+            '-profile:a', aacProfileName,
+            '-b:a', `${brK}k`,
+            '-afterburner', '1',
+            '-f', 'adts',
+            'pipe:1',
+          ];
+        } else {
+          formatArgs = [
+            '-codec:a', 'aac',
+            '-b:a', `${brK}k`,
+            '-f', 'adts',
+            'pipe:1',
+          ];
+        }
+      } else {
+        console.warn(`⚠️ Unknown target codec "${targetCodec}", falling back to MP3 for ad`);
+        formatArgs = [
+          '-codec:a', 'libmp3lame',
+          '-b:a', `${brK}k`,
+          '-write_xing', '0',
+          '-f', 'mp3',
+          'pipe:1',
+        ];
+      }
+
+      let buf;
+      try {
+        buf = await runFfmpegToBuffer([...baseArgs, ...formatArgs]);
+      } catch (ffmpegErr) {
+        if (formatArgs.includes('libfdk_aac')) {
+          if ((aacProfileName === 'aac_he' || aacProfileName === 'aac_he_v2') && !ALLOW_AAC_PROFILE_MISMATCH) {
+            aacDiagnostics.skipped_incompatible_encoder++;
+            console.warn(`⚠️ FFmpeg libfdk_aac failed for ${aacProfileName}; refusing incompatible AAC-LC fallback`);
+            return null;
+          }
+          console.warn('⚠️ FFmpeg libfdk_aac failed, retrying with native aac...');
+          ffmpegCapabilities.useFdkAac = false;
+          formatArgs = [
+            '-codec:a', 'aac',
+            '-b:a', `${brK}k`,
+            '-f', 'adts',
+            'pipe:1',
+          ];
+          buf = await runFfmpegToBuffer([...baseArgs, ...formatArgs]);
+        } else {
+          console.error(`❌ FFmpeg transcode error for ad URL (${sanitizeUrlForDisplay(adUrl)}):`, ffmpegErr.message);
+          throw ffmpegErr;
+        }
+      }
+
+      let cleaned = buf;
+      if (targetCodec === 'mp3') {
+        cleaned = stripId3v2(buf);
+      } else if (isTargetAac) {
+        const frames = parseAllAdtsFrames(buf);
+        if (frames.length === 0) {
+          console.warn('⚠️ No valid ADTS frames parsed from transcoded ad buffer; rejecting creative');
+          aacDiagnostics.rejected_ad_config_mismatch++;
+          return null;
+        }
+
+        let start = 0;
+        let end = frames.length;
+        if (frames.length > 4) {
+          start = 2;
+          end = frames.length - 1;
+        } else if (frames.length > 2) {
+          start = 1;
+          end = frames.length - 1;
+        }
+
+        cleaned = Buffer.concat(frames.slice(start, end));
+        console.log(
+          `🧼 Trimmed ADTS ad frames: total=${frames.length}, used=${end - start}, dropped_head=${start}, dropped_tail=${frames.length - end}`
+        );
+
+        const validation = validatePreparedAacFrames(cleaned, profile);
+        if (!validation.ok) {
+          aacDiagnostics.rejected_ad_config_mismatch++;
+          console.warn(`⚠️ [${station}] Rejecting prepared AAC ad (${validation.reason})`);
+          return null;
+        }
+      }
+
+      console.log(`📦 Transcoded & cached ad: ${(cleaned.length / 1024).toFixed(1)} KB [${cacheKey}]`);
+      setRamAdCache(cacheKey, cleaned);
+
+      try {
+        await fs.promises.mkdir(path.dirname(diskPath), { recursive: true });
+        await fs.promises.writeFile(diskPath, cleaned);
+      } catch (writeErr) {
+        console.error('Failed to write ad cache to disk:', writeErr.message);
+      }
+
+      return cleaned;
+    } finally {
+      if (tmpInputFile) {
+        await fs.promises.unlink(tmpInputFile).catch(() => {});
       }
     }
-
-    console.log(
-      `📦 Transcoded & cached ad: ${(cleaned.length / 1024).toFixed(1)} KB [${cacheKey}]`
-    );
-
-    setRamAdCache(cacheKey, cleaned);
-
-    try {
-      await fs.promises.mkdir(path.dirname(diskPath), { recursive: true });
-      await fs.promises.writeFile(diskPath, cleaned);
-    } catch (writeErr) {
-      console.error('Failed to write ad cache to disk:', writeErr.message);
-    }
-
-    return cleaned;
   })();
 
   adTranscodeInFlight.set(cacheKey, workPromise);
@@ -344,6 +416,8 @@ module.exports = {
   setRamAdCache,
   getAdMaterialCacheIdentity,
   cacheKeyToPath,
+  pruneDiskCache,
   clearAdCache,
+  downloadMediaToTempFile,
   fetchAdToBuffer,
 };

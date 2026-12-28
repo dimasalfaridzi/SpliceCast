@@ -13,7 +13,13 @@ const https = require('https');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { DatabaseSync } = require('node:sqlite');
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} catch (err) {
+  console.log('[SKIP] node:sqlite is unavailable in this Node.js build (requires Node >= 22.5.0). Skipping SQLite feature tests.');
+  process.exit(0);
+}
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'splicecast-feat-test-'));
 const testCfgFile = path.join(tmpDir, 'outputs.json');
@@ -22,6 +28,7 @@ const testSqliteFile = path.join(tmpDir, 'ssai.sqlite');
 fs.mkdirSync(testCacheDir, { recursive: true });
 fs.writeFileSync(testCfgFile, JSON.stringify({ outputs: {} }));
 
+const TEST_ADMIN_TOKEN = 'test-admin-secret-token-feat';
 process.env.SSAI_TEST_EXPORT = '1';
 process.env.SSAI_ALLOW_PRIVATE = '1';
 process.env.SSAI_CONFIG_FILE = testCfgFile;
@@ -30,6 +37,8 @@ process.env.SSAI_SQLITE_ENABLED = '1';
 process.env.SSAI_SQLITE_FILE = testSqliteFile;
 process.env.SSAI_TELEMETRY_RETENTION_DAYS = '30';
 process.env.SSAI_PREROLL_COOLDOWN_SEC = '900';
+process.env.SPLICECAST_ADMIN_TOKEN = TEST_ADMIN_TOKEN;
+process.env.SPLICECAST_PRIVACY_IP_MODE = 'full';
 
 const engine = require('../index.js');
 const { createSqliteTelemetry, toBucketHour } = require('../src/telemetry/sqlite-telemetry.js');
@@ -64,7 +73,10 @@ function callServer(method, reqPath) {
     const req = new EventEmitter();
     req.url = reqPath;
     req.method = method;
-    req.headers = { host: 'localhost:9000' };
+    req.headers = {
+      host: 'localhost:9000',
+      authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+    };
     req.socket = { remoteAddress: '127.0.0.1' };
 
     const chunks = [];

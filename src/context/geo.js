@@ -1,5 +1,7 @@
 'use strict';
 
+const { resolveClientIp } = require('../security/proxy-trust');
+
 let geoip = null;
 try {
   geoip = require('geoip-lite');
@@ -8,27 +10,7 @@ try {
 }
 
 function getRealClientIp(req) {
-  if (!req) return '127.0.0.1';
-  const headers = req.headers || {};
-  const candidates = [
-    headers['cf-connecting-ip'],
-    headers['true-client-ip'],
-    headers['x-real-ip'],
-    headers['x-forwarded-for'],
-    req.socket && req.socket.remoteAddress,
-  ];
-
-  for (const raw of candidates) {
-    if (!raw) continue;
-    const first = String(raw).split(',')[0].trim();
-    const clean = first.startsWith('::ffff:') ? first.slice(7) : first;
-    if (clean && clean !== '127.0.0.1' && clean !== '::1' && clean !== 'localhost') {
-      return clean;
-    }
-  }
-
-  const fallback = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '127.0.0.1';
-  return fallback.startsWith('::ffff:') ? fallback.slice(7) : fallback;
+  return resolveClientIp(req);
 }
 
 function getGeoFromIp(ip) {

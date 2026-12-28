@@ -3,6 +3,7 @@
 const { SPLICECAST_VERSION, VAST_REQUEST_TIMEOUT_MS } = require('../config/env');
 const { getOutputConfig } = require('../config/runtime-config');
 const { isPublicIp, fetchUrl } = require('../security/ssrf');
+const { getPrivacyForwardIpToVast, sanitizeUrlForDisplay } = require('../security/privacy');
 const { extractListenerContext } = require('../context/listener-context');
 const { streamProfiles } = require('../audio/profile');
 const { pick, pickAttr, timeToSeconds, cdataText } = require('./xml');
@@ -16,7 +17,7 @@ async function decideAdForListener(req, station, trigger = 'url') {
   const forwardParams = outputCfg ? outputCfg.vast_forward_params : null;
 
   const macroContext = {
-    clientIp: ctx.clientIp,
+    clientIp: getPrivacyForwardIpToVast() ? ctx.clientIp : '',
     userAgent: ctx.userAgent,
     stationSlug: station,
     placement,
@@ -72,9 +73,9 @@ async function decideAdForListener(req, station, trigger = 'url') {
         'Accept': 'application/xml, text/xml;q=0.9, */*;q=0.1',
         'User-Agent': macroContext.userAgent || `Mozilla/5.0 (compatible; SpliceCast/${SPLICECAST_VERSION})`,
       };
-      if (isPublicIp(macroContext.clientIp)) {
-        fetchHeaders['X-Forwarded-For'] = macroContext.clientIp;
-        fetchHeaders['X-Real-IP'] = macroContext.clientIp;
+      if (getPrivacyForwardIpToVast() && isPublicIp(ctx.clientIp)) {
+        fetchHeaders['X-Forwarded-For'] = ctx.clientIp;
+        fetchHeaders['X-Real-IP'] = ctx.clientIp;
       }
       if (macroContext.refererUrl) {
         fetchHeaders['Referer'] = macroContext.refererUrl;
@@ -125,18 +126,16 @@ async function decideAdForListener(req, station, trigger = 'url') {
         }
       }
 
-      // Check for VAST Wrapper (<VASTAdTagURI>)
       const wrapperMatch = rawXml.match(/<VASTAdTagURI[^>]*>([\s\S]*?)<\/VASTAdTagURI>/i);
       if (wrapperMatch) {
         const wrappedUri = cdataText(wrapperMatch[1]).trim();
         if (wrappedUri.startsWith('http')) {
-          console.log(`🔀 Following VAST wrapper (depth ${depth + 1}): ${wrappedUri}`);
+          console.log(`🔀 Following VAST wrapper (depth ${depth + 1}): ${sanitizeUrlForDisplay(wrappedUri)}`);
           const wrappedOk = await tryFetchVast(wrappedUri, depth + 1);
           if (wrappedOk) return true;
         }
       }
 
-      // Extract MediaFiles (supports both audio and video material)
       const mediaFiles = Array.from(rawXml.matchAll(/<MediaFile\b[^>]*>([\s\S]*?)<\/MediaFile>/gi));
       const candidates = [];
 
@@ -165,11 +164,6 @@ async function decideAdForListener(req, station, trigger = 'url') {
         return false;
       }
 
-      // 4-tier MediaFile selection:
-      // 1. Audio matching target stream codec (AAC / MP3)
-      // 2. Any audio format
-      // 3. Video formats (FFmpeg extracts audio)
-      // 4. First available candidate URL
       const targetIsAac = resolveTargetIsAac();
       let selected = candidates.find((c) => {
         const t = c.type;
@@ -192,7 +186,7 @@ async function decideAdForListener(req, station, trigger = 'url') {
 
       ad_url = selected.url;
       mime_type = selected.type;
-      console.log(`🎯 Selected VAST media: ${ad_url} (type=${mime_type})`);
+      console.log(`🎯 Selected VAST media: ${sanitizeUrlForDisplay(ad_url)} (type=${mime_type})`);
       return !!ad_url;
     } catch (e) {
       console.error(`⚠️ Error fetching VAST for ${station}:`, e.message);
@@ -233,7 +227,7 @@ async function decideAdForListener(req, station, trigger = 'url') {
     };
   }
 
-  console.log(`✅ Parsed VAST ad (${winningProvider}): ${ad_url} (${mime_type || 'unknown'}), tracking events: [${Object.keys(tracking).join(', ')}]`);
+  console.log(`✅ Parsed VAST ad (${winningProvider}): ${sanitizeUrlForDisplay(ad_url)} (${mime_type || 'unknown'}), tracking events: [${Object.keys(tracking).join(', ')}]`);
   return {
     action: 'ad',
     ad_url,

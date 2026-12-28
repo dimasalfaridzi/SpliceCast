@@ -4,6 +4,7 @@ const {
   SQLITE_DB_FILE,
   SQLITE_TELEMETRY_ENABLED,
   SQLITE_RETENTION_DAYS,
+  AUDIT_RETENTION_DAYS,
   SQLITE_FLUSH_MS,
 } = require('../config/env');
 const { loadRuntimeConfig } = require('../config/runtime-config');
@@ -13,11 +14,20 @@ const sqliteTelemetry = createSqliteTelemetry({
   dbPath: SQLITE_DB_FILE,
   enabled: SQLITE_TELEMETRY_ENABLED,
   retentionDays: SQLITE_RETENTION_DAYS,
+  auditRetentionDays: AUDIT_RETENTION_DAYS,
   flushIntervalMs: SQLITE_FLUSH_MS,
 });
 
 const activeListenersByOutput = new Map(); // slug -> Map<connId, clientInfo>
 const outputRuntimeStats = new Map();      // slug -> stats object
+
+function getTotalActiveListeners() {
+  let total = 0;
+  for (const map of activeListenersByOutput.values()) {
+    total += map.size;
+  }
+  return total;
+}
 
 function ensureOutputStats(station) {
   if (!station) return null;
@@ -95,7 +105,7 @@ function getActiveClientsMap() {
   for (const [k, v] of activeListenersByOutput.entries()) {
     map[k] = Array.from(v.entries()).map(([id, info]) => ({
       id,
-      ip: info.ip || '127.0.0.1',
+      ip: info.ip || '',
       user_agent: info.user_agent || '',
       connected_at: info.connected_at,
       duration_seconds: Math.max(0, Math.round((Date.now() - info.connect_time_ms) / 1000)),
@@ -159,6 +169,7 @@ module.exports = {
   sqliteTelemetry,
   activeListenersByOutput,
   outputRuntimeStats,
+  getTotalActiveListeners,
   recordOutputConnect,
   recordOutputAdPlay,
   recordOutputVastNoFill,

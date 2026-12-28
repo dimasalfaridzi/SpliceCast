@@ -3,10 +3,22 @@
 const { spawn } = require('child_process');
 const { STREAM_PROFILE_TTL_MS } = require('../config/env');
 const { resolveOriginUrl } = require('../config/runtime-config');
+const { validateOutboundUrl } = require('../security/ssrf');
+const { sanitizeUrlForDisplay } = require('../security/privacy');
 const { samplingFrequencyIndex } = require('./adts');
+const { ffprobeSemaphore, trackChildProcess } = require('./concurrency');
 
+const MAX_STREAM_PROFILES = 500;
 const streamProfiles = {};
 const profileDetectInFlight = new Map(); // profileKey -> Promise<object>
+
+function setStreamProfile(profileKey, profile) {
+  const keys = Object.keys(streamProfiles);
+  if (!streamProfiles[profileKey] && keys.length >= MAX_STREAM_PROFILES) {
+    delete streamProfiles[keys[0]];
+  }
+  streamProfiles[profileKey] = profile;
+}
 
 function getCachedStreamProfile(profileKey) {
   const entry = streamProfiles[profileKey];
@@ -50,7 +62,6 @@ function mergeAdtsIntoProfile(baseProfile, adtsHeader) {
     p.decoded_channels = p.channels || (adtsHeader.channelConfig > 0 ? adtsHeader.channelConfig : 2);
   }
 
-  // Only confirm SBR/PS by cross-checking ADTS core vs decoded output; never infer from ADTS alone.
   if (p.verified_from_ffprobe && p.output_sample_rate && p.core_sample_rate) {
     if (p.output_sample_rate === p.core_sample_rate * 2) {
       p.sbr_present = true;
@@ -174,39 +185,48 @@ function buildStreamCodecProfile(ffprobeStream = null, adtsHeader = null, defaul
   return profile;
 }
 
-function runFfprobe(args, timeoutMs = 4000) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('ffprobe', args);
-    let out = '';
-    let err = '';
-    let settled = false;
+async function runFfprobe(args, timeoutMs = 4000) {
+  const release = await ffprobeSemaphore.acquire(timeoutMs);
+  try {
+    return await new Promise((resolve, reject) => {
+      const proc = trackChildProcess(spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'pipe'] }));
+      let out = '';
+      let err = '';
+      let settled = false;
 
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { proc.kill('SIGKILL'); } catch (_) {}
-      reject(new Error(`ffprobe timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { proc.kill('SIGKILL'); } catch (_) {}
+        reject(new Error(`ffprobe timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
 
-    proc.stdout.on('data', (d) => (out += d.toString()));
-    proc.stderr.on('data', (d) => (err += d.toString()));
+      proc.stdout.on('data', (d) => {
+        if (out.length < 256 * 1024) out += d.toString();
+      });
+      proc.stderr.on('data', (d) => {
+        if (err.length < 8192) err += d.toString();
+      });
 
-    proc.on('error', (e) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(e);
+      proc.on('error', (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      });
+
+      proc.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) return resolve(out);
+        console.error('ffprobe failed:', err.trim());
+        reject(new Error(`ffprobe exited with code ${code}`));
+      });
     });
-
-    proc.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) return resolve(out);
-      console.error('ffprobe failed:', err);
-      reject(new Error(`ffprobe exited with code ${code}`));
-    });
-  });
+  } finally {
+    release();
+  }
 }
 
 async function detectStreamProfile(station, mountPath) {
@@ -225,10 +245,26 @@ async function detectStreamProfile(station, mountPath) {
         bitrate: 128000,
       });
     }
-    console.log(`🔍 Detecting stream profile for ${station} from ${url}`);
+
+    try {
+      // Enforce outbound destination policy before handing URL to ffprobe.
+      await validateOutboundUrl(url);
+    } catch (policyErr) {
+      console.warn(`⚠️ Outbound policy blocked ffprobe for ${station} (${sanitizeUrlForDisplay(url)}): ${policyErr.message}`);
+      return buildStreamCodecProfile(null, null, {
+        codec: 'mp3',
+        sample_rate: 44100,
+        channels: 2,
+        bitrate: 128000,
+      });
+    }
+
+    console.log(`🔍 Detecting stream profile for ${station} from ${sanitizeUrlForDisplay(url)}`);
 
     const args = [
       '-v', 'quiet',
+      '-protocol_whitelist', 'http,https,tcp,tls,crypto',
+      '-rw_timeout', '4000000',
       '-print_format', 'json',
       '-show_streams',
       '-select_streams', 'a:0',
@@ -250,7 +286,7 @@ async function detectStreamProfile(station, mountPath) {
         ch: profile.decoded_channels,
         br: profile.bitrate,
       });
-      streamProfiles[profileKey] = profile;
+      setStreamProfile(profileKey, profile);
       return profile;
     } catch (e) {
       console.error('ffprobe failed/timed out, using header/default profile:', e && e.message ? e.message : e);
@@ -273,6 +309,7 @@ async function detectStreamProfile(station, mountPath) {
 
 module.exports = {
   streamProfiles,
+  setStreamProfile,
   getCachedStreamProfile,
   buildStreamCodecProfile,
   mergeAdtsIntoProfile,

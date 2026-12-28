@@ -38,15 +38,21 @@ for rel in "${PERSISTENT_FILES[@]}"; do
   fi
 done
 
-# Fresh-install bootstrap only. Existing files above are never touched.
+# Fresh-install bootstrap for outputs.json only.
+# control/control-config.php is intentionally NOT auto-copied from example
+# so fresh installs have no publicly known default credentials.
 if [[ ! -f "$DEST_DIR/config/outputs.json" && -f "$DEST_DIR/config/outputs.json.example" ]]; then
   cp -a "$DEST_DIR/config/outputs.json.example" "$DEST_DIR/config/outputs.json"
+  chmod 660 "$DEST_DIR/config/outputs.json" || true
   echo "Created fresh config/outputs.json from example"
 fi
 
-if [[ ! -f "$DEST_DIR/control/control-config.php" && -f "$DEST_DIR/control/control-config.php.example" ]]; then
-  cp -a "$DEST_DIR/control/control-config.php.example" "$DEST_DIR/control/control-config.php"
-  echo "Created fresh control/control-config.php from example"
+if [[ ! -f "$DEST_DIR/control/control-config.php" ]]; then
+  echo
+  echo "IMPORTANT: control/control-config.php has not been initialized."
+  echo "Run the CLI setup script before exposing /control:"
+  echo "  php '$DEST_DIR/control/setup.php'"
+  echo "Then set the printed SPLICECAST_ADMIN_TOKEN in your PM2/systemd environment."
 fi
 
 if command -v node >/dev/null 2>&1; then
@@ -54,9 +60,12 @@ if command -v node >/dev/null 2>&1; then
 fi
 if command -v php >/dev/null 2>&1; then
   php -l "$DEST_DIR/control/index.php" >/dev/null
+  php -l "$DEST_DIR/control/setup.php" >/dev/null
 fi
 
 echo
 echo "Update copied successfully. Persistent /control configuration was preserved."
-echo "Restart/reload the existing PM2 process as its normal PM2 user:"
+echo "Recommended: run SpliceCast as an unprivileged service user (e.g. 'splicecast')"
+echo "with config/ owned by splicecast:www-data (mode 2770) and control-config.php mode 0640."
+echo "Reload PM2 as its normal unprivileged user:"
 echo "  cd '$DEST_DIR' && pm2 reload splicecast --update-env"
