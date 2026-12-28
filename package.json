@@ -1,0 +1,34 @@
+{
+  "name": "splicecast",
+  "version": "1.0.0",
+  "private": false,
+  "description": "Open-source server-side audio insertion (SSAI) engine for live ICY and HLS streams — ads, promos, station IDs, announcements, and dynamic audio breaks.",
+  "license": "AGPL-3.0-or-later",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ssai",
+    "sgai",
+    "audio",
+    "streaming",
+    "icecast",
+    "shoutcast",
+    "icy",
+    "hls",
+    "vast",
+    "ffmpeg",
+    "aac",
+    "adts",
+    "radio"
+  ],
+  "scripts": {
+    "start": "node index.js",
+    "check": "node scripts/check-syntax.js",
+    "test": "node test/ssai_engine_test.js && node test/aac_splice_test.js && node test/features_test.js"
+  },
+  "dependencies": {
+    "geoip-lite": "^1.4.10"
+  }
+}

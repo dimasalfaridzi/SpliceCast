@@ -1,0 +1,10 @@
+<?php
+return [
+    'username' => 'admin',
+    // Default password: change-me-now
+    // Replace this with: php -r "echo password_hash('YOUR-NEW-PASSWORD', PASSWORD_DEFAULT), PHP_EOL;"
+    'password_hash' => '$2y$12$pFhdq9yof/IALoFzHtSoauuL5ueo.nI1Hw2pQPJkrVarkS.1RZFrW',
+    'config_file' => dirname(__DIR__) . '/config/outputs.json',
+    'sqlite_file' => dirname(__DIR__) . '/config/ssai.sqlite',
+    'ssai_internal_url' => 'http://127.0.0.1:9000',
+];

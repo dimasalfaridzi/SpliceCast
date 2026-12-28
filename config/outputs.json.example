@@ -1,0 +1,46 @@
+{
+  "audience": {
+    "gender_aliases": {
+      "male": ["m", "male"],
+      "female": ["f", "female"],
+      "non_binary": ["nb", "non-binary", "non_binary"]
+    },
+    "source_domains": {},
+    "source_aliases": {},
+    "custom_fields": {
+      "segment": {
+        "aliases": ["seg"],
+        "multi": true,
+        "uppercase": true,
+        "allowed": []
+      },
+      "tier": {
+        "multi": false,
+        "lowercase": true,
+        "allowed": ["free", "plus", "premium"]
+      }
+    }
+  },
+  "outputs": {
+    "example-station": {
+      "name": "Example Station",
+      "enabled": true,
+      "origin_url": "https://origin.example.com/stream.mp3",
+      "vast_url": "https://ads.example.com/vast?ip=[IP]&ua=[UA]&cb=[CB]&city=[CITY]&station=[STATION]",
+      "fallback_vast_url": "https://fallback-ads.example.com/vast?cb=[CB]",
+      "vast_routing_mode": "cascade",
+      "vast_primary_weight": 70,
+      "vast_cascade_on_no_fill": true,
+      "vast_forward_params": [],
+      "break_trigger_cues": "AdBreaks",
+      "ga4_measurement_id": "",
+      "ga4_api_secret": "",
+      "public_path": "/live/example-station",
+      "preroll_enabled": true,
+      "preroll_vast_mode": "main",
+      "preroll_vast_url": "",
+      "preroll_cooldown_enabled": true,
+      "preroll_cooldown_sec": 900
+    }
+  }
+}

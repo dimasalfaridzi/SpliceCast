@@ -1,0 +1,43 @@
+server {
+    listen 443 ssl http2;
+    server_name stream.example.com;
+
+    # Your existing TLS directives go here.
+
+    location ^~ /control/ {
+        alias /opt/splicecast/control/;
+        index index.php;
+        try_files $uri $uri/ /control/index.php?$query_string;
+    }
+
+    location ~ ^/control/(.+\.php)$ {
+        alias /opt/splicecast/control/$1;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /opt/splicecast/control/$1;
+        fastcgi_param DOCUMENT_ROOT /opt/splicecast/control;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+    }
+
+    # Restrict administrative/debug endpoints so only local PHP /control reaches them.
+    location ~ ^/(health|ping|reload|admin|outputs|debug|decision|clear_cache|trigger_break)(/|$) {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+        proxy_pass http://127.0.0.1:9000;
+    }
+
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_set_header Icy-MetaData $http_icy_metadata;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_pass http://127.0.0.1:9000;
+    }
+}

@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Runtime caches and HLS segments
+ad_cache/
+hls_out/
+adasset_cache/
+
+# Live deployment config & secrets (use *.example templates)
+config/outputs.json
+config/ssai.sqlite
+config/ssai.sqlite-wal
+config/ssai.sqlite-shm
+control/control-config.php
+
+# OS / logs / backups
+.DS_Store
+Thumbs.db
+*.log
+*.bak
+*.tmp
